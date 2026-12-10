@@ -3,8 +3,11 @@
 A personal wiki that is built and maintained from Markdown notes (Obsidian),
 combining a **deterministic** pipeline with a **local model**.
 
-The idea comes from [LLM Wiki](Tools/LLMWiki.md) (an archived copy of Andrej
-Karpathy's gist lives in `Tools/LLMWiki.md`):
+In a hurry? Jump to [Agent quick start](#agent-quick-start) and let an agent
+install and run everything.
+
+The idea comes from [LLM Wiki](Tools/LLMWiki.md), an archived copy of Andrej
+Karpathy's gist kept in the repository:
 instead of retrieving document chunks on every question (RAG), the model
 **compiles knowledge once** into a persistent, interconnected, cumulative wiki.
 Every new source updates the summaries and the concept/entity pages; every
@@ -19,52 +22,10 @@ SmartWiki turns that idea into a reproducible, cheap process:
   relations, and answers.
 - Everything stays on disk: manifest, cache, and plain Markdown pages.
 
-## Layers
-
-```
-Source/                    original notes (immutable)
-Wiki/
-  <slug>.md                summary per source
-  Topics/                  concepts and entities (multiple sources)
-  Analyses/                answered and archived questions
-  index.md                 knowledge catalog
-  log.md                   chronological log
-  _sources.md              catalog of source summaries
-  _tags.md                 tag index
-  _graph.md                graph (hubs, orphans, Mermaid)
-  _lint.md / _quality.md   reports
-.smartwiki/                manifest, cache, and lock (not versioned)
-```
-
-`Source/` is the truth; `Wiki/` is the layer written by the tool. Do not mix the
-generated wiki with a manual one: use a dedicated folder (`Wiki/SmartWiki/` in a
-real vault).
-
-## Requirements
-
-- Python 3.10+ (tested with 3.14).
-- `PyYAML`.
-- An OpenAI-compatible endpoint (default `http://localhost:8080/v1`; override
-  it in `Tools/smartwiki.yaml`). It is optional: `--no-llm` works without a
-  model.
-
-## Quick start
-
-```bash
-./Tools/smartwiki doctor          # environment, paths, and endpoint
-./Tools/smartwiki metrics         # vault statistics
-./Tools/smartwiki ingest --limit 10
-./Tools/smartwiki compile --limit 5
-./Tools/smartwiki build
-./Tools/smartwiki lint --write
-./Tools/smartwiki quality --write
-./Tools/smartwiki query "what do I know about OpenWrt?"
-```
-
-To copy an existing Obsidian vault into `Source/`, keep its folder structure and
-exclude `AGENTS.md`, `.obsidian/`, attachments, and the generated wiki itself.
-
 ## Agent quick start
+
+Requirements: Python 3.10+ with PyYAML (`pip install pyyaml`). A model endpoint
+is optional; without one, add `--no-llm` to `ingest`.
 
 Let an agent install the tool into an existing vault and run the ingestion. The
 repository is self-describing: `AGENTS.md` holds the rules and `Tools/LLMWiki.md`
@@ -115,6 +76,51 @@ Notes:
   stay identical.
 - The full ingestion is one sequential process; do not parallelize it with
   subagents, because the local server has a single slot.
+
+## Layers
+
+```
+Source/                    original notes (immutable)
+Wiki/
+  <slug>.md                summary per source
+  Topics/                  concepts and entities (multiple sources)
+  Analyses/                answered and archived questions
+  index.md                 knowledge catalog
+  log.md                   chronological log
+  _sources.md              catalog of source summaries
+  _tags.md                 tag index
+  _graph.md                graph (hubs, orphans, Mermaid)
+  _lint.md / _quality.md   reports
+.smartwiki/                manifest, cache, and lock (not versioned)
+```
+
+`Source/` is the truth; `Wiki/` is the layer written by the tool. Do not mix the
+generated wiki with a manual one: use a dedicated folder (`Wiki/SmartWiki/` in a
+real vault).
+
+## Requirements
+
+- Python 3.10+ (tested with 3.14).
+- `PyYAML`.
+- An OpenAI-compatible endpoint (default `http://localhost:8080/v1`; override
+  it in `Tools/smartwiki.yaml`). It is optional: `--no-llm` works without a
+  model.
+
+## Manual quick start
+
+```bash
+./Tools/smartwiki doctor          # environment, paths, and endpoint
+./Tools/smartwiki metrics         # vault statistics
+./Tools/smartwiki ingest --limit 10
+./Tools/smartwiki compile --limit 5
+./Tools/smartwiki build
+./Tools/smartwiki lint --write
+./Tools/smartwiki quality --write
+./Tools/smartwiki query "what do I know about OpenWrt?"
+```
+
+To copy an existing Obsidian vault into `Source/`, keep its folder structure and
+exclude `AGENTS.md`, `.obsidian/`, attachments, and the generated wiki itself.
 
 ## Commands
 
