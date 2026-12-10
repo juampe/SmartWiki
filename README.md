@@ -122,6 +122,11 @@ Cada página incluye frontmatter (`source`, `source_hash`, `tags`, `model`,
 `generated`), resumen, puntos clave, entidades, etiquetas, conexiones,
 relacionadas y enlace a la fuente.
 
+Los enlaces apuntan a las notas originales de `Source/`, no a las páginas
+generadas: así el grafo y la navegación siempre llevan al texto completo. El
+índice agrupa por la primera carpeta significativa (saltándose la carpeta
+envolvente común, si existe).
+
 ## Diseño
 
 - **Manifiesto** (`.smartwiki/manifest.json`): hash, slug, metadatos y tokens

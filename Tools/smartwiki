@@ -794,13 +794,18 @@ def as_str_list(value, limit: int = 20) -> list[str]:
 
 
 def clean_model_result(obj: dict) -> dict:
-    title = str(obj.get("title", "")).strip()[:160]
+    title = re.sub(r"\s+", " ", str(obj.get("title", ""))).strip()[:160]
     summary = str(obj.get("summary", "")).strip()[:1200]
+    tags = []
+    for t in as_str_list(obj.get("tags"), 12):
+        t = re.sub(r"\s+", "-", t.strip().lstrip("#")).strip("-")
+        if t:
+            tags.append(t)
     return {
         "title": title,
         "summary": summary,
         "key_points": as_str_list(obj.get("key_points"), 6),
-        "tags": as_str_list(obj.get("tags"), 12),
+        "tags": list(dict.fromkeys(tags)),
         "entities": as_str_list(obj.get("entities"), 12),
         "links": as_str_list(obj.get("links"), 10),
         "category": str(obj.get("category", "")).strip()[:120],
@@ -954,14 +959,37 @@ def render_page(cfg: Config, note: Note, res: dict, slug: str, links: list[str],
     return "".join(out)
 
 
+def common_wrapper(notes: list[Note]) -> list[str]:
+    """Prefijo de carpetas común a todas las notas (p. ej. la carpeta del vault)."""
+    dirs = [PurePosixPath(n.rel).parent.parts for n in notes]
+    if not dirs:
+        return []
+    common = list(dirs[0])
+    for parts in dirs[1:]:
+        i = 0
+        while i < len(common) and i < len(parts) and common[i] == parts[i]:
+            i += 1
+        common = common[:i]
+        if not common:
+            break
+    return common
+
+
 def write_indexes(cfg: Config, state: State, notes: list[Note] | None = None) -> None:
     cfg.wiki.mkdir(parents=True, exist_ok=True)
     groups = collections.defaultdict(list)
     tagmap = collections.defaultdict(list)
+    wrapper = common_wrapper(notes or [])
+
+    def group_of(rel: str) -> str:
+        parts = PurePosixPath(rel).parent.parts
+        rest = parts[len(wrapper):]
+        return rest[0] if rest else "General"
+
     for rel, meta in sorted(state.notes.items()):
         if meta.get("status") not in ("ok", "fallback", "deterministic"):
             continue
-        cat = meta.get("category") or (rel.split("/", 1)[0] if "/" in rel else "General")
+        cat = group_of(rel)
         groups[cat].append((rel, meta))
         for t in meta.get("tags") or []:
             tagmap[t.casefold()].append((t, rel, meta))
@@ -1132,9 +1160,14 @@ def cmd_metrics(cfg: Config, args) -> int:
     total_words = sum(n.words for n in notes)
     total_chars = sum(n.chars for n in notes)
     tags = collections.Counter(t.casefold() for n in notes for t in n.tags)
-    folders = collections.Counter(
-        (n.rel.split("/", 1)[0] if "/" in n.rel else "General") for n in notes
-    )
+    wrapper = common_wrapper(notes)
+
+    def folder_of(rel: str) -> str:
+        parts = PurePosixPath(rel).parent.parts
+        rest = parts[len(wrapper):]
+        return rest[0] if rest else "General"
+
+    folders = collections.Counter(folder_of(n.rel) for n in notes)
     unresolved = 0
     link_total = 0
     for n in notes:
@@ -1274,6 +1307,7 @@ def cmd_ingest(cfg: Config, args) -> int:
             cached = state.cache_get(cache_key) if not force else None
             if cached:
                 res = cached.get("result")
+                model_used = True
                 tokens = cached.get("usage") or {}
                 note_tin = int(tokens.get("tokens_in") or 0)
                 note_tout = int(tokens.get("tokens_out") or 0)
@@ -1314,7 +1348,10 @@ def cmd_ingest(cfg: Config, args) -> int:
         res["links"] = links
         related = [r for r in related_index.related(note, k=3)
                    if r != note.rel and r not in links]
-        res["tags"] = list(dict.fromkeys([*res.get("tags", []), *note.tags]))[:12]
+        merged_tags: dict[str, str] = {}
+        for t in [*res.get("tags", []), *note.tags]:
+            merged_tags.setdefault(t.casefold(), t)
+        res["tags"] = list(merged_tags.values())[:12]
         # evitar colisiones de slug
         if target.exists() and (prev.get("slug") != slug):
             slug = f"{slug}-{note.hash[:6]}"
@@ -1336,6 +1373,8 @@ def cmd_ingest(cfg: Config, args) -> int:
             "slug": slug, "wiki_rel": wrel, "title": res.get("title") or note.title,
             "summary": res.get("summary") or "", "category": res.get("category") or "",
             "tags": res.get("tags") or [], "links": links, "related": related,
+            "key_points": res.get("key_points") or [],
+            "entities": res.get("entities") or [],
             "status": ("ok" if model_used else ("fallback" if error else "deterministic")),
             "model": cfg.model if model_used else "deterministic",
             "tokens_in": note_tin if model_used else 0,
@@ -1491,18 +1530,42 @@ def cmd_quality(cfg: Config, args) -> int:
         summary = str(meta.get("summary") or fm.get("summary") or "").strip()
         tags = meta.get("tags") or fm.get("tags") or []
         links = meta.get("links") or []
+        related = meta.get("related") or []
         link_ok = all(idx.resolve(link_target(cfg, l))[0] for l in links) if links else True
-        score = 0
-        score += 20 if 60 <= len(summary) <= 1200 else (10 if summary else 0)
-        score += 15 if meta.get("key_points") is not None or "## Puntos clave" in body else 8
-        score += 10 if tags else 0
-        score += 15 if (links and link_ok) else (5 if links else 0)
-        score += 20 if meta.get("hash") == (notes.get(rel).hash if notes.get(rel) else meta.get("hash")) else 0
-        score += 10 if "[TRUNCADO]" not in body else 3
-        score += 10 if meta.get("status") == "ok" else (5 if meta.get("status") == "deterministic" else 0)
+        key_points = meta.get("key_points") or []
+        entities = meta.get("entities") or []
+        fresh = meta.get("hash") == (notes.get(rel).hash if notes.get(rel) else meta.get("hash"))
+        total_links = len(links) + len(related)
+        slen = len(summary)
+        if 120 <= slen <= 900:
+            score = 25
+        elif 60 <= slen <= 1400:
+            score = 20
+        else:
+            score = 10 if slen else 0
+        if len(key_points) >= 3 or "## Puntos clave" in body:
+            score += 15
+        elif key_points:
+            score += 8
+        if 4 <= len(tags) <= 8:
+            score += 10
+        elif 2 <= len(tags) <= 12:
+            score += 7
+        elif tags:
+            score += 3
+        if total_links >= 2 and link_ok:
+            score += 15
+        elif total_links == 1 and link_ok:
+            score += 10
+        elif total_links:
+            score += 4
+        score += 15 if fresh else 0
+        score += 10 if "[TRUNCADO]" not in body else 0
+        score += 5 if meta.get("status") == "ok" else (3 if meta.get("status") == "deterministic" else 0)
+        score += 5 if (entities or "## Entidades" in body) else 0
         rows.append({"rel": rel, "wiki": meta.get("wiki_rel"), "title": meta.get("title"),
                      "score": score, "status": meta.get("status"), "summary_len": len(summary),
-                     "links": len(links), "tags": len(tags)})
+                     "links": len(links), "related": len(related), "tags": len(tags)})
     rows.sort(key=lambda r: (r["score"], r["rel"]))
     avg = round(sum(r["score"] for r in rows) / len(rows), 1) if rows else 0
 
@@ -1782,6 +1845,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         cfg = load_config(args)
+        # ingest/build escriben el manifiesto: un solo proceso a la vez.
+        if args.command in ("ingest", "build") and not getattr(args, "dry_run", False):
+            with Lock(cfg.work):
+                return int(args.func(cfg, args) or 0)
         return int(args.func(cfg, args) or 0)
     except SmartWikiError as e:
         print(f"error: {e}", file=sys.stderr)
