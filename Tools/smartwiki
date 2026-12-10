@@ -46,9 +46,9 @@ try:
 except Exception:  # pragma: no cover
     fcntl = None
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 APP = "smartwiki"
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 CONFIG_CANDIDATES = ("Tools/smartwiki.yaml", "smartwiki.yaml")
 USER_CONFIG = Path("~/.config/smartwiki/config.yaml")
 
@@ -190,6 +190,10 @@ class Config:
     vault_root: Path
     source: Path
     wiki: Path
+    topics: Path
+    analyses: Path
+    index_path: Path
+    log_path: Path
     work: Path
     exclude: list[str]
     include: list[str]
@@ -210,6 +214,11 @@ class Config:
     expand_links: bool
     max_context_chars: int
     judge_sample: int
+    min_df: int
+    max_topics: int
+    topic_sources: int
+    topic_chars: int
+    topic_exclude: list[str]
     raw: dict
 
 
@@ -247,6 +256,7 @@ def load_config(args) -> Config:
     ing = raw.get("ingest") or {}
     qry = raw.get("query") or {}
     qual = raw.get("quality") or {}
+    comp = raw.get("compile") or {}
 
     root_s = getattr(args, "vault", None) or vault.get("root", "..")
     root = Path(os.path.expanduser(str(root_s)))
@@ -270,6 +280,19 @@ def load_config(args) -> Config:
     work = work if work.is_absolute() else (root / work)
     work = work.resolve()
 
+    def resolve_out(value, default: Path) -> Path:
+        p = Path(os.path.expanduser(str(value if value is not None else default)))
+        return (p if p.is_absolute() else (root / p)).resolve()
+
+    # La wiki de conocimiento vive junto a los resúmenes de fuentes. Si estos
+    # están en una carpeta llamada Sources, los temas van al mismo nivel
+    # (p. ej. Wiki/SmartWiki/Sources -> Wiki/SmartWiki/Topics).
+    base = wiki.parent if wiki.name.lower() == "sources" else wiki
+    topics = resolve_out(vault.get("topics"), base / "Topics")
+    analyses = resolve_out(vault.get("analyses"), base / "Analyses")
+    index_path = resolve_out(vault.get("index"), base / "index.md")
+    log_path = resolve_out(vault.get("log"), base / "log.md")
+
     exclude = list(vault.get("exclude") or [])
     exclude += [
         ".obsidian/**", "**/.obsidian/**", ".trash/**", "**/.trash/**",
@@ -282,6 +305,7 @@ def load_config(args) -> Config:
             exclude += [rel, rel + "/**"]
         except ValueError:
             pass
+    exclude = list(dict.fromkeys(exclude))
 
     base_url = getattr(args, "endpoint", None) or model.get("base_url") or "http://127.0.0.1:8080/v1"
     model_name = getattr(args, "model", None) or model.get("model") or "local-model"
@@ -294,6 +318,10 @@ def load_config(args) -> Config:
         vault_root=root,
         source=source,
         wiki=wiki,
+        topics=topics,
+        analyses=analyses,
+        index_path=index_path,
+        log_path=log_path,
         work=work,
         exclude=exclude,
         include=list(vault.get("include") or ["**/*.md", "*.md"]),
@@ -314,6 +342,12 @@ def load_config(args) -> Config:
         expand_links=bool(qry.get("expand_links", True)),
         max_context_chars=int(qry.get("max_context_chars", 14000)),
         judge_sample=int(qual.get("judge_sample", 0)),
+        min_df=int(comp.get("min_df", 3)),
+        max_topics=int(comp.get("max_topics", 60)),
+        topic_sources=int(comp.get("sources_per_topic", 8)),
+        topic_chars=int(comp.get("max_chars", 12000)),
+        topic_exclude=list(comp.get("exclude_sources") or
+                           ["Vacaciones", "Perfil Laboral", "copilot"]),
         raw=raw,
     )
     if not cfg.source.is_dir():
@@ -324,7 +358,8 @@ def load_config(args) -> Config:
 def config_dict(cfg: Config, redact: bool = True) -> dict:
     d = dataclasses.asdict(cfg)
     d.pop("raw", None)
-    for k in ("path", "vault_root", "source", "wiki", "work"):
+    for k in ("path", "vault_root", "source", "wiki", "topics", "analyses",
+              "index_path", "log_path", "work"):
         d[k] = str(d[k])
     if redact and d.get("api_key"):
         d["api_key"] = "***"
@@ -360,6 +395,18 @@ class Note:
     chars: int
     hash: str
     mtime: float
+
+
+def split_frontmatter_text(text: str) -> tuple[str, str]:
+    """Devuelve (frontmatter crudo con delimitadores, cuerpo)."""
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    if not text.startswith("---"):
+        return "", text
+    m = re.match(r"^---\s*\n(.*?)\n(?:---|\.\.\.)\s*(?:\n|$)", text, re.S)
+    if not m:
+        return "", text
+    return text[:m.end()], text[m.end():]
 
 
 def split_frontmatter(text: str) -> tuple[dict, str]:
@@ -602,18 +649,25 @@ class State:
     def __init__(self, work: Path):
         self.work = work
         self.path = work / "manifest.json"
-        self.data = {"version": 1, "updated": None, "notes": {}, "runs": []}
+        self.data = {"version": 1, "updated": None, "notes": {}, "topics": {},
+                     "analyses": {}, "runs": []}
         if self.path.exists():
             try:
                 self.data = json.loads(read_text(self.path))
             except Exception as e:
                 raise SmartWikiError(f"manifest corrupto {self.path}: {e}")
             self.data.setdefault("notes", {})
+            self.data.setdefault("topics", {})
+            self.data.setdefault("analyses", {})
             self.data.setdefault("runs", [])
 
     @property
     def notes(self) -> dict:
         return self.data["notes"]
+
+    @property
+    def topics(self) -> dict:
+        return self.data["topics"]
 
     def save(self) -> None:
         self.data["updated"] = now_iso()
@@ -763,19 +817,95 @@ class ModelClient:
         raise ModelError(last or "fallo desconocido del modelo")
 
 
+def repair_json(fragment: str) -> str | None:
+    """Cierra comillas, arrays y objetos de un JSON truncado."""
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in fragment:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack and stack[-1] == ch:
+            stack.pop()
+    out = fragment
+    if in_str:
+        out += '"'
+    out = out.rstrip()
+    out = re.sub(r",\s*$", "", out)
+    # "clave": sin valor al final
+    out = re.sub(r',?\s*"[^"]*"\s*:\s*$', "", out)
+    out = re.sub(r",\s*$", "", out)
+    if not out or out in ("{", "["):
+        return None
+    out += "".join(reversed(stack))
+    # comas antes de cierre
+    out = re.sub(r",\s*([}\]])", r"\1", out)
+    try:
+        json.loads(out)
+    except Exception:
+        return None
+    return out
+
+
 def extract_json(text: str) -> dict | None:
     t = text.strip()
     if t.startswith("```"):
         t = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", t)
         t = re.sub(r"\s*```$", "", t)
+        t = t.rstrip("`").rstrip()
     start, end = t.find("{"), t.rfind("}")
-    if start < 0 or end <= start:
+    if start < 0:
         return None
-    try:
-        obj = json.loads(t[start:end + 1])
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        return None
+    candidates = []
+    if end > start:
+        candidates.append(t[start:end + 1])
+    candidates.append(t[start:])
+    for frag in candidates:
+        try:
+            obj = json.loads(frag)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            fixed = repair_json(frag)
+            if fixed:
+                try:
+                    obj = json.loads(fixed)
+                    if isinstance(obj, dict):
+                        return obj
+                except Exception:
+                    pass
+    return None
+
+
+def chat_json(client: "ModelClient", messages: list[dict], *, max_tokens: int,
+              temperature: float = 0.1) -> tuple[dict, dict]:
+    """Pide JSON y reintenta una vez si la respuesta viene truncada o envuelta."""
+    mr = client.chat(messages, max_tokens=max_tokens, temperature=temperature)
+    obj = extract_json(mr["text"])
+    if obj is not None:
+        return obj, mr
+    nudge = messages + [{
+        "role": "user",
+        "content": "Devuelve únicamente el objeto JSON completo y válido, sin "
+                   "markdown, sin explicaciones y sin texto adicional.",
+    }]
+    mr2 = client.chat(nudge, max_tokens=max_tokens, temperature=0.0)
+    obj = extract_json(mr2["text"])
+    if obj is None:
+        raise ModelError("JSON inválido: " + mr2["text"][:200])
+    mr2["tokens_in"] = int(mr2.get("tokens_in") or 0) + int(mr.get("tokens_in") or 0)
+    mr2["tokens_out"] = int(mr2.get("tokens_out") or 0) + int(mr.get("tokens_out") or 0)
+    return obj, mr2
 
 
 def as_str_list(value, limit: int = 20) -> list[str]:
@@ -821,8 +951,11 @@ def summarize_prompt(cfg: Config, note: Note, link_titles: list[str]) -> list[di
         "Eres un bibliotecario técnico. Resumes notas para una wiki personal. "
         "No inventes datos. Devuelve SOLO un objeto JSON válido, sin markdown, "
         "con las claves: title, summary, key_points, tags, entities, links, category. "
-        f"Escribe en {cfg.language}. summary debe tener 2-3 frases; key_points 3-5 "
-        "puntos breves; tags 3-8 etiquetas; links solo títulos de notas existentes."
+        f"Escribe en {cfg.language}. summary: 2-3 frases (máx. 600 caracteres); "
+        "key_points: 3-5 puntos breves; tags: 3-8; links: solo títulos existentes. "
+        "entities: 3-8 nombres propios relevantes (personas, organizaciones, "
+        "productos, tecnologías, lugares); evita términos genéricos y fragmentos "
+        "de acrónimos. Sé conciso: la respuesta completa debe caber en 1000 tokens."
     )
     user = (
         f"Nota: {note.rel}\nTítulo: {note.title}\n"
@@ -919,7 +1052,8 @@ def link_target(cfg: Config, rel: str) -> str:
 
 def render_page(cfg: Config, note: Note, res: dict, slug: str, links: list[str],
                 model_used: bool, error: str | None = None,
-                related: list[str] | None = None) -> str:
+                related: list[str] | None = None,
+                redactions: list[str] | None = None) -> str:
     fm = {
         "title": res["title"] or note.title,
         "source": note.rel,
@@ -932,6 +1066,8 @@ def render_page(cfg: Config, note: Note, res: dict, slug: str, links: list[str],
     }
     if error:
         fm["error"] = error[:300]
+    if redactions:
+        fm["redactions"] = redactions
     if yaml is not None:
         front = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
     else:
@@ -1005,7 +1141,7 @@ def write_indexes(cfg: Config, state: State, notes: list[Note] | None = None) ->
             if sm:
                 lines.append(f" — {sm}")
             lines.append("\n")
-    atomic_write(cfg.wiki / "_index.md", "".join(lines))
+    atomic_write(cfg.wiki / "_sources.md", "".join(lines))
 
     lines = [f"# Etiquetas\n\nGenerado: {now_iso()}\n\n"]
     for key in sorted(tagmap, key=lambda k: (-len(tagmap[k]), k)):
@@ -1100,6 +1236,446 @@ def dot_graph(graph: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# wiki de conocimiento: temas y entidades (patrón LLM Wiki)
+# ---------------------------------------------------------------------------
+
+GENERIC_TOPICS = {
+    "revision", "devel", "configuracion", "guia", "tutorial", "resumen", "notas",
+    "apuntes", "ejemplo", "ejemplos", "instalacion", "instalaciones", "uso",
+    "problema", "problemas", "solucion", "soluciones", "comandos", "script",
+    "scripts", "general", "otros", "varios", "temas", "wiki", "indice", "log",
+    "fuente", "fuentes", "documentacion", "manual", "introduccion", "concepto",
+    "conceptos", "teoria", "practica", "errores", "fallos", "pruebas", "test",
+    "tests", "pendiente", "pendientes", "novedades", "cambios", "referencia",
+    "aprendizaje", "recursos", "utilidades", "informacion", "conocimiento",
+    "compra", "compras", "gestiones", "troubleshooting", "diagnostico",
+    "diagnóstico",
+}
+
+SECRET_PATTERNS = [
+    ("clave privada",
+     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     "[CLAVE PRIVADA REDACTADA]"),
+    ("credencial",
+     re.compile(r"(?i)\b(password|passwd|contrase(?:ñ|n)a|token|api[_-]?key|secret)\b"
+                r"\s*[:=]\s*([^\s,;]{3,})"),
+     lambda m: f"{m.group(1)}=[REDACTADO]"),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+     "[EMAIL REDACTADO]"),
+    ("IP", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[IP REDACTADA]"),
+    ("MAC", re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b"), "[MAC REDACTADA]"),
+    ("URL con credenciales",
+     re.compile(r"\bhttps?://[^\s/@]+:[^\s/@]+@[^\s]+"), "[URL CON CREDENCIALES REDACTADA]"),
+    ("token/hash largo", re.compile(r"\b[A-Fa-f0-9]{40,}\b"), "[TOKEN REDACTADO]"),
+    ("host interno",
+     re.compile(r"\b[A-Za-z0-9-]+\.(?:local|lan|home|internal|corp)\b"),
+     "[HOST REDACTADO]"),
+]
+
+
+def sanitize_text(text: str) -> tuple[str, list[str]]:
+    warnings: list[str] = []
+    for name, pat, repl in SECRET_PATTERNS:
+        def sub(m, repl=repl):
+            return repl(m) if callable(repl) else repl
+        text, n = pat.subn(sub, text)
+        if n:
+            warnings.append(f"{name} ({n})")
+    return text, warnings
+
+
+def topic_key(term: str) -> str:
+    t = norm(str(term))
+    t = re.sub(r"[\[\](){}`*_#>|]", " ", t)
+    t = re.sub(r"[^a-z0-9+#. /-]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" ./-")
+    return t[:80]
+
+
+def valid_topic_key(key: str) -> bool:
+    if not (3 <= len(key) <= 60):
+        return False
+    if key in GENERIC_TOPICS or not re.search(r"[a-z]", key):
+        return False
+    if len(key.split()) > 6:
+        return False
+    if key.startswith(("http", "www ")):
+        return False
+    return True
+
+
+def excluded_topic_source(rel: str, cfg: Config) -> bool:
+    reln = norm(rel)
+    for pat in cfg.topic_exclude:
+        p = norm(pat)
+        if p and (reln == p or reln.startswith(p + "/") or ("/" + p + "/") in ("/" + reln + "/")):
+            return True
+    return False
+
+
+def source_docs(cfg: Config, state: State) -> list[dict]:
+    """Resúmenes de fuentes ya generados, con etiquetas y entidades."""
+    docs = []
+    for rel, meta in sorted(state.notes.items()):
+        if meta.get("status") not in ("ok", "fallback", "deterministic"):
+            continue
+        if excluded_topic_source(rel, cfg):
+            continue
+        page = cfg.vault_root / (meta.get("wiki_rel") or "")
+        if not page.exists():
+            continue
+        try:
+            _, body = split_frontmatter(read_text(page))
+        except Exception:
+            continue
+        # Las notas vacías o casi vacías no aportan conocimiento a los temas.
+        if len(re.sub(r"\s+", " ", body).strip()) < 80:
+            continue
+        ents: list[str] = []
+        m = re.search(r"(?ms)^## Entidades\s*\n+(.*?)(?=\n## |\Z)", body)
+        if m:
+            for part in re.split(r"[,;\n]", m.group(1)):
+                part = part.strip(" -•.\t")
+                if 2 <= len(part) <= 80:
+                    ents.append(part)
+        tags = [str(t) for t in (meta.get("tags") or [])]
+        docs.append({
+            "rel": rel,
+            "title": meta.get("title") or PurePosixPath(rel).stem,
+            "body": body,
+            "tags": tags,
+            "entities": ents,
+            "hash": meta.get("hash") or "",
+            "wiki_rel": meta.get("wiki_rel"),
+            "_norm": norm(body),
+        })
+    return docs
+
+
+def _terms_of_doc(doc: dict) -> dict[str, tuple[str, str]]:
+    terms: dict[str, tuple[str, str]] = {}
+    for t in doc["tags"]:
+        k = topic_key(t)
+        if valid_topic_key(k):
+            terms.setdefault(k, (str(t), "concept"))
+    for e in doc["entities"]:
+        k = topic_key(e)
+        if valid_topic_key(k):
+            terms.setdefault(k, (e, "entity"))
+    for k in list(terms):
+        title, kind = terms[k]
+        if kind == "entity":
+            terms[k] = (title, "entity")
+    return terms
+
+
+def canonical_display(key: str, docs: list[dict]) -> str:
+    """Busca la forma real (mayúsculas/espacios) del término en las fuentes."""
+    if len(key) > 30 or " " in key:
+        return ""
+    pattern = re.compile(r"\b" + r"\s*".join(re.escape(c) for c in key) + r"\b", re.I)
+    forms: collections.Counter = collections.Counter()
+    for d in docs[:80]:
+        body = d["body"][:20000]
+        for m in pattern.finditer(body):
+            # ignora hashtags (#tema) y enlaces
+            if m.start() > 0 and body[m.start() - 1] in "#":
+                continue
+            forms[m.group(0)] += 1
+    if not forms:
+        return ""
+    def rank(item):
+        form, count = item
+        return (count + (5 if any(c.isupper() for c in form) else 0)
+                + (3 if " " in form else 0), count)
+    return max(forms.items(), key=rank)[0]
+
+
+def extract_topics(docs: list[dict], cfg: Config,
+                   cap: int | None = None) -> list[dict]:
+    raw_counts: collections.Counter = collections.Counter()
+    raw_docs: dict[str, set[str]] = collections.defaultdict(set)
+    displays: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    kinds: dict[str, str] = {}
+
+    for d in docs:
+        for k, (display, kind) in _terms_of_doc(d).items():
+            raw_counts[k] += 1
+            raw_docs[k].add(d["rel"])
+            displays[k][display] += 1
+            if kind == "entity":
+                kinds[k] = "entity"
+
+    # fusiona "elite dangerous" y "elitedangerous"
+    groups: dict[str, list[str]] = collections.defaultdict(list)
+    for k in raw_counts:
+        groups[k.replace(" ", "")].append(k)
+
+    canonical: dict[str, str] = {}
+    for compact, keys in groups.items():
+        if len(keys) == 1:
+            canonical[keys[0]] = keys[0]
+            continue
+        best = max(keys, key=lambda k: (" " in k, raw_counts[k], len(k), k))
+        for k in keys:
+            canonical[k] = best
+
+    counts: collections.Counter = collections.Counter()
+    docsets: dict[str, set[str]] = collections.defaultdict(set)
+    for k, c in raw_counts.items():
+        ck = canonical.get(k, k)
+        counts[ck] += c
+        docsets[ck] |= raw_docs[k]
+        displays[ck].update(displays[k])
+        if kinds.get(k) == "entity":
+            kinds[ck] = "entity"
+
+    total = max(1, len(docs))
+    candidates = []
+    for k, df in counts.items():
+        if df < cfg.min_df:
+            continue
+        score = df * math.log(1 + total / df)
+        title = displays[k].most_common(1)[0][0] if displays[k] else k
+        candidates.append({
+            "key": k, "title": title, "kind": kinds.get(k, "concept"),
+            "df": df, "sources": sorted(docsets[k]), "score": round(score, 3),
+        })
+    candidates.sort(key=lambda x: (-x["score"], -x["df"], x["key"]))
+    candidates = candidates[: (cfg.max_topics if cap is None else cap)]
+    for c in candidates:
+        c["title"] = canonical_display(c["key"], docs) or c["title"]
+    return candidates
+
+
+def topic_occurrence(doc: dict, key: str) -> int:
+    compact = key.replace(" ", "")
+    tags = [topic_key(t) for t in doc["tags"]]
+    ents = [topic_key(e) for e in doc["entities"]]
+    score = 0
+    if key in tags or compact in (t.replace(" ", "") for t in tags):
+        score += 6
+    if key in ents or compact in (e.replace(" ", "") for e in ents):
+        score += 6
+    if key in topic_key(doc["title"]):
+        score += 3
+    if key in doc["_norm"] or compact in doc["_norm"].replace(" ", ""):
+        score += 2
+    return score
+
+
+def select_topic_sources(topic: dict, docs: list[dict], max_n: int) -> list[dict]:
+    scored = []
+    for d in docs:
+        if d["rel"] not in topic["sources"]:
+            continue
+        s = topic_occurrence(d, topic["key"])
+        if s:
+            scored.append((s, d["title"].casefold(), d))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [d for _, _, d in scored[:max_n]]
+
+
+def topic_slug_map(topics: list[dict]) -> dict[str, str]:
+    used: set[str] = set()
+    out = {}
+    for t in topics:
+        s = slugify(t["title"] or t["key"])
+        if s in used:
+            s = f"{s}-{sha256_text(t['key'])[:6]}"
+        used.add(s)
+        out[t["key"]] = s
+    return out
+
+
+def topic_signature(topic: dict, selected: list[dict], cfg: Config) -> str:
+    parts = [PROMPT_VERSION, "topic", cfg.model, topic["key"]]
+    parts += [f"{d['rel']}:{d['hash']}" for d in selected]
+    return sha256_text("|".join(parts))
+
+
+def topic_prompt(cfg: Config, topic: dict, selected: list[dict],
+                 current: str, known: list[str] | None = None) -> list[dict]:
+    per = max(700, cfg.topic_chars // max(1, len(selected)))
+    blocks = []
+    for d in selected:
+        body = d["body"]
+        body = re.split(r"\n## (?:Relacionadas|Fuente)\b", body)[0]
+        blocks.append(f"### {d['title']}\nFuente: {d['rel']}\n{truncate(body, per)}")
+    system = (
+        f"Eres un bibliotecario que mantiene una wiki personal de conocimiento "
+        f"reutilizable, en {cfg.language}. Integra varias fuentes en una sola "
+        "página de tema o entidad, generalizando. Reglas: no copies datos "
+        "específicos de proyectos, hostnames, direcciones, credenciales, datos "
+        "personales ni secretos; tampoco conviertas la página en un archivo de "
+        "fuentes. No describas el proceso de síntesis ni digas que las fuentes "
+        "son notas internas o personales: escribe conocimiento directamente. Usa el nombre "
+        "canónico del tema en title, con mayúsculas correctas. Señala "
+        "contradicciones o incertidumbres en sus campos, no en el resumen, y no "
+        "inventes. Devuelve SOLO un objeto JSON válido con: title, summary "
+        "(4-6 frases, máx. 900 caracteres), key_points (4-8), relations (títulos "
+        "de la lista de temas existentes), contradictions, open_questions, "
+        "tags (3-8). Sé conciso pero completo."
+    )
+    user = (
+        f"Tema: {topic['title']} ({topic['kind']})\n"
+        f"Fuentes seleccionadas: {len(selected)}\n\n"
+        + "\n\n".join(blocks)
+        + (f"\n\nTemas existentes para relations (usa solo estos títulos):\n"
+           + "; ".join(known[:70]) if known else "")
+        + (f"\n\nPágina actual (actualízala, no la dupliques):\n{truncate(current, 3000)}"
+           if current else "")
+        + "\n\nDevuelve el JSON."
+    )
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": user}]
+
+
+def clean_topic_result(obj: dict) -> dict:
+    summary = str(obj.get("summary", "")).strip()[:1500]
+    tags = []
+    for t in as_str_list(obj.get("tags"), 12):
+        t = re.sub(r"\s+", "-", t.strip().lstrip("#")).strip("-")
+        if t:
+            tags.append(t)
+    return {
+        "title": re.sub(r"\s+", " ", str(obj.get("title", ""))).strip()[:160],
+        "summary": summary,
+        "key_points": as_str_list(obj.get("key_points"), 7),
+        "relations": as_str_list(obj.get("relations"), 8),
+        "contradictions": as_str_list(obj.get("contradictions"), 5),
+        "open_questions": as_str_list(obj.get("open_questions"), 5),
+        "tags": list(dict.fromkeys(tags)),
+    }
+
+
+def deterministic_topic_result(topic: dict, selected: list[dict]) -> dict:
+    sentences = []
+    for d in selected[:3]:
+        body = re.sub(r"(?m)^#{1,6}.*$", " ", d["body"])
+        body = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", body)
+        body = re.sub(r"\[\[[^\]]*\]\]", " ", body)
+        body = re.sub(r"https?://\S+", " ", body)
+        body = re.sub(r"\s+", " ", body)
+        for s in re.split(r"(?<=[.!?])\s+", body):
+            s = s.strip()
+            if len(s) > 60:
+                sentences.append(s)
+                break
+    summary = " ".join(sentences)[:1200]
+    tags = collections.Counter(
+        t for d in selected for t in d["tags"] if valid_topic_key(topic_key(t))
+    )
+    return {
+        "title": topic["title"],
+        "summary": summary,
+        "key_points": [],
+        "relations": [],
+        "contradictions": [],
+        "open_questions": [],
+        "tags": [t for t, _ in tags.most_common(8)],
+    }
+
+
+def render_topic_page(cfg: Config, topic: dict, res: dict, selected: list[dict],
+                      related: list[tuple[str, str]], model_used: bool,
+                      error: str | None, redactions: list[str]) -> str:
+    fm = {
+        "title": res["title"] or topic["title"],
+        "kind": topic["kind"],
+        "tags": res["tags"],
+        "sources": [d["rel"] for d in selected],
+        "source_count": len(selected),
+        "updated": now_iso(),
+        "model": cfg.model if model_used else "deterministic",
+        "generator": f"{APP} {VERSION}",
+    }
+    if error:
+        fm["error"] = error[:300]
+    if redactions:
+        fm["redactions"] = redactions
+    front = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip() if yaml else json.dumps(fm, ensure_ascii=False, indent=2)
+    out = [f"---\n{front}\n---\n", f"# {res['title'] or topic['title']}\n"]
+    if res.get("summary"):
+        out.append(res["summary"].strip() + "\n\n")
+    if res.get("key_points"):
+        out.append("## Ideas clave\n")
+        out += [f"- {p}\n" for p in res["key_points"]]
+    if related:
+        out.append("\n## Relaciones\n")
+        out += [f"- [[{p[:-3] if p.endswith('.md') else p}|{title}]]\n"
+                for p, title in related]
+    if res.get("contradictions"):
+        out.append("\n## Contradicciones y límites\n")
+        out += [f"- {c}\n" for c in res["contradictions"]]
+    if res.get("open_questions"):
+        out.append("\n## Preguntas abiertas\n")
+        out += [f"- {q}\n" for q in res["open_questions"]]
+    if res.get("tags"):
+        out.append("\n" + " ".join("#" + t for t in res["tags"]) + "\n")
+    out.append("\n## Fuentes\n")
+    for d in selected:
+        out.append(f"- [[{link_target(cfg, d['rel'])}|{d['title']}]]\n")
+    return "".join(out)
+
+
+def write_topic_index(cfg: Config, state: State) -> None:
+    groups: dict[str, list[dict]] = collections.defaultdict(list)
+    for key, meta in state.topics.items():
+        page = cfg.vault_root / (meta.get("page") or "")
+        if not page.exists():
+            continue
+        groups[meta.get("kind") or "concept"].append(meta)
+    for meta in state.data.get("analyses", {}).values():
+        page = cfg.vault_root / (meta.get("page") or "")
+        if page.exists():
+            groups["analysis"].append(meta)
+
+    labels = {"concept": "Conceptos", "entity": "Entidades", "analysis": "Análisis"}
+    total = sum(len(v) for v in groups.values())
+    try:
+        src_link = (cfg.wiki / "_sources.md").relative_to(cfg.vault_root)
+        src_link = src_link.with_suffix("").as_posix()
+        sources_ref = f"[[{src_link}|catálogo de fuentes]]"
+    except ValueError:
+        sources_ref = "`_sources.md`"
+    lines = [f"# Índice de la wiki\n\nActualizado: {now_iso()}\n\n",
+             f"Temas y análisis: {total}. Resúmenes de fuentes: {len(state.notes)} "
+             f"en {sources_ref}.\n"]
+    for kind in ("concept", "entity", "analysis"):
+        items = groups.get(kind) or []
+        if not items:
+            continue
+        lines.append(f"\n## {labels[kind]}\n\n")
+        for meta in sorted(items, key=lambda m: norm(m.get("title") or m.get("page") or "")):
+            page = meta.get("page") or ""
+            link = page[:-3] if page.endswith(".md") else page
+            summary = re.sub(r"\s+", " ", str(meta.get("summary") or ""))[:160]
+            lines.append(f"- [[{link}|{meta.get('title') or page}]]")
+            count = meta.get("source_count") or len(meta.get("sources") or [])
+            if kind != "analysis" and count:
+                lines.append(f" ({count} fuentes)")
+            if summary:
+                lines.append(f" — {summary}")
+            lines.append("\n")
+    atomic_write(cfg.index_path, "".join(lines))
+
+
+def log_append(cfg: Config, action: str, title: str, detail: list[str] | None = None) -> None:
+    cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
+    date = _dt.date.today().isoformat()
+    entry = f"## [{date}] {action} | {title}\n"
+    for line in detail or []:
+        entry += f"- {line}\n"
+    entry += "\n"
+    if not cfg.log_path.exists():
+        atomic_write(cfg.log_path, "# Log\n\n" + entry)
+    else:
+        with open(cfg.log_path, "a", encoding="utf-8") as fh:
+            fh.write(entry)
+
+
+# ---------------------------------------------------------------------------
 # comandos
 # ---------------------------------------------------------------------------
 
@@ -1119,6 +1695,8 @@ def cmd_doctor(cfg: Config, args) -> int:
     print(f"config: {cfg.path}")
     print(f"source: {cfg.source}")
     print(f"wiki:   {cfg.wiki}")
+    print(f"topics: {cfg.topics}")
+    print(f"index:  {cfg.index_path}")
     print(f"work:   {cfg.work}")
     print(f"model:  {cfg.model} @ {api_base(cfg.base_url)}")
     if yaml is None:
@@ -1200,6 +1778,18 @@ def cmd_metrics(cfg: Config, args) -> int:
                 cur = next((n for n in notes if n.rel == rel), None)
                 if cur and cur.hash != meta.get("hash"):
                     stale += 1
+    topic_count = 0
+    analysis_count = 0
+    topic_tin = topic_tout = 0
+    if state:
+        topic_count = sum(
+            1 for m in state.topics.values()
+            if (cfg.vault_root / (m.get("page") or "")).exists())
+        analysis_count = sum(
+            1 for m in state.data.get("analyses", {}).values()
+            if (cfg.vault_root / (m.get("page") or "")).exists())
+        topic_tin = sum(int(m.get("tokens_in") or 0) for m in state.topics.values())
+        topic_tout = sum(int(m.get("tokens_out") or 0) for m in state.topics.values())
     data = {
         "source": str(cfg.source), "notes": len(notes), "words": total_words,
         "chars": total_chars, "attachments": attachments,
@@ -1209,6 +1799,9 @@ def cmd_metrics(cfg: Config, args) -> int:
                   "orphans": graph["stats"]["orphans"], "hubs": graph["stats"]["hubs"][:8]},
         "generated": generated, "coverage": round(100 * generated / len(notes), 1) if notes else 0.0,
         "stale": stale, "fallback": fallback,
+        "topics": topic_count, "analyses": analysis_count,
+        "index": cfg.index_path.exists(), "log": cfg.log_path.exists(),
+        "topic_tokens_in": topic_tin, "topic_tokens_out": topic_tout,
         "tokens_in": tin, "tokens_out": tout,
         "estimated": {"prefill_seconds": round(tin / 840, 1) if tin else 0,
                       "decode_seconds": round(tout / 50, 1) if tout else 0},
@@ -1221,8 +1814,13 @@ def cmd_metrics(cfg: Config, args) -> int:
         print(f"Enlaces: {link_total} | sin resolver: {unresolved} | etiquetas: {len(tags)}")
         print(f"Grafo: {data['graph']['nodes']} nodos, {data['graph']['edges']} enlaces, {data['graph']['orphans']} huérfanas")
         print(f"Wiki: {generated}/{len(notes)} ({data['coverage']}%) | obsoletas: {stale} | fallback: {fallback}")
+        print(f"Conocimiento: {topic_count} temas | {analysis_count} análisis | "
+              f"índice: {'sí' if data['index'] else 'no'} | log: {'sí' if data['log'] else 'no'}")
         if tin or tout:
             print(f"Tokens: {tin:,} in / {tout:,} out | coste local: 0")
+        if topic_tin or topic_tout:
+            print(f"Temas: {topic_tin:,} in / {topic_tout:,} out "
+                  f"({topic_count} páginas)")
         print("Top etiquetas: " + ", ".join(f"#{t} ({c})" for t, c in tags.most_common(10)))
         print("Top carpetas: " + ", ".join(f"{t} ({c})" for t, c in folders.most_common(8)))
     if getattr(args, "write", False):
@@ -1258,7 +1856,10 @@ def cmd_ingest(cfg: Config, args) -> int:
     notes = list(all_notes)
     only = getattr(args, "only", None) or []
     if only:
-        notes = [n for n in notes if any(fnmatch.fnmatch(n.rel, p) or fnmatch.fnmatch(n.title, p) for p in only)]
+        pats = [norm(p) for p in only]
+        notes = [n for n in notes if any(
+            fnmatch.fnmatch(norm(n.rel), p) or fnmatch.fnmatch(norm(n.title), p)
+            for p in pats)]
     limit = int(getattr(args, "limit", 0) or 0)
     if limit > 0:
         notes = notes[:limit]
@@ -1288,7 +1889,8 @@ def cmd_ingest(cfg: Config, args) -> int:
     for i, note in enumerate(notes, 1):
         slug = slugify(note.title or note.path.stem)
         target = cfg.wiki / f"{slug}.md"
-        cache_key = sha256_text(f"{PROMPT_VERSION}|{cfg.model}|{cfg.max_chars}|{note.text}")
+        cache_key = sha256_text(
+            f"{PROMPT_VERSION}|{cfg.model}|{cfg.max_chars}|{note.rel}|{note.title}|{note.text}")
         prev = state.notes.get(note.rel) or {}
         if (not force and cfg.skip_unchanged and prev.get("hash") == note.hash
                 and prev.get("cache_key") == cache_key and target.exists()
@@ -1303,7 +1905,7 @@ def cmd_ingest(cfg: Config, args) -> int:
         error = None
         res = None
         note_tin = note_tout = 0
-        if client is not None:
+        if client is not None and len(note.body.strip()) >= cfg.min_chars:
             cached = state.cache_get(cache_key) if not force else None
             if cached:
                 res = cached.get("result")
@@ -1316,10 +1918,8 @@ def cmd_ingest(cfg: Config, args) -> int:
             else:
                 link_titles = [idx.by_rel[h].title for l in note.links for h in idx.resolve(l.target)[0][:1]]
                 try:
-                    mr = client.chat(summarize_prompt(cfg, note, link_titles))
-                    obj = extract_json(mr["text"])
-                    if obj is None:
-                        raise ModelError("JSON inválido: " + mr["text"][:200])
+                    obj, mr = chat_json(client, summarize_prompt(cfg, note, link_titles),
+                                        max_tokens=max(cfg.max_tokens, 1200))
                     res = clean_model_result(obj)
                     model_used = True
                     note_tin, note_tout = mr["tokens_in"], mr["tokens_out"]
@@ -1352,6 +1952,18 @@ def cmd_ingest(cfg: Config, args) -> int:
         for t in [*res.get("tags", []), *note.tags]:
             merged_tags.setdefault(t.casefold(), t)
         res["tags"] = list(merged_tags.values())[:12]
+        redactions: list[str] = []
+        for field in ("title", "summary"):
+            clean, warns = sanitize_text(str(res.get(field) or ""))
+            res[field] = clean
+            redactions += warns
+        for field in ("key_points", "entities"):
+            vals = []
+            for item in res.get(field) or []:
+                clean, warns = sanitize_text(str(item))
+                vals.append(clean)
+                redactions += warns
+            res[field] = vals
         # evitar colisiones de slug
         if target.exists() and (prev.get("slug") != slug):
             slug = f"{slug}-{note.hash[:6]}"
@@ -1365,7 +1977,8 @@ def cmd_ingest(cfg: Config, args) -> int:
                     old_page.unlink()
                 except OSError:
                     pass
-        text = render_page(cfg, note, res, slug, links, model_used, error, related)
+        text = render_page(cfg, note, res, slug, links, model_used, error, related,
+                           sorted(set(redactions)))
         atomic_write(target, text)
         wrel = target.relative_to(cfg.vault_root).as_posix()
         state.notes[note.rel] = {
@@ -1380,6 +1993,7 @@ def cmd_ingest(cfg: Config, args) -> int:
             "tokens_in": note_tin if model_used else 0,
             "tokens_out": note_tout if model_used else 0,
             "updated": now_iso(), "error": error,
+            "redactions": sorted(set(redactions)),
         }
         stats["processed"] += 1
         state.save()
@@ -1397,6 +2011,13 @@ def cmd_ingest(cfg: Config, args) -> int:
         write_indexes(cfg, state, source_notes(cfg))
         graph = build_graph_data(cfg, source_notes(cfg), state)
         write_graph_page(cfg, graph)
+        if state.topics or state.data.get("analyses"):
+            write_topic_index(cfg, state)
+        log_append(cfg, "ingest", f"{stats['processed']} fuentes",
+                   [f"omitidas: {stats['skipped']}",
+                    f"fallback: {stats['fallback']}",
+                    f"errores: {stats['errors']}",
+                    f"tokens: {stats['tokens_in']}/{stats['tokens_out']}"])
         atomic_write(log_path, "\n".join(log_lines) + "\n")
     summary = {"ok": True, "seconds": round(time.time() - started, 1), **stats}
     if getattr(args, "json", False):
@@ -1404,6 +2025,225 @@ def cmd_ingest(cfg: Config, args) -> int:
     else:
         print(f"Procesadas: {stats['processed']} | omitidas: {stats['skipped']} | "
               f"fallback: {stats['fallback']} | errores: {stats['errors']} | "
+              f"tokens: {stats['tokens_in']:,}/{stats['tokens_out']:,} | "
+              f"{summary['seconds']}s")
+    return 0
+
+
+def key_df(docs: list[dict], key: str) -> int:
+    """Nº de fuentes que siguen mencionando un tema (sin contar variantes raras)."""
+    compact = key.replace(" ", "")
+    n = 0
+    for d in docs:
+        for k in _terms_of_doc(d):
+            if k == key or k.replace(" ", "") == compact:
+                n += 1
+                break
+    return n
+
+
+def cmd_compile(cfg: Config, args) -> int:
+    state = State(cfg.work)
+    if not state.notes:
+        raise SmartWikiError("no hay fuentes resumidas; ejecuta ingest primero")
+    docs = source_docs(cfg, state)
+    if not docs:
+        raise SmartWikiError("no hay páginas de fuentes; ejecuta ingest primero")
+    topics = extract_topics(docs, cfg)
+    only = getattr(args, "only", None) or []
+    if only:
+        pats = [norm(p) for p in only]
+        # Con --only no aplicamos el tope de max_topics: permite recompilar un
+        # tema que quedó fuera de la selección habitual.
+        topics = extract_topics(docs, cfg, cap=len(docs) * 100)
+        topics = [t for t in topics if any(
+            fnmatch.fnmatch(norm(t["title"]), p) or fnmatch.fnmatch(norm(t["key"]), p)
+            for p in pats)]
+    limit = int(getattr(args, "limit", 0) or 0)
+    if limit > 0:
+        topics = topics[:limit]
+    if not topics:
+        print("no hay temas candidatos (prueba a bajar min_df o revisar las fuentes)",
+              file=sys.stderr)
+        return 0
+
+    cfg.topics.mkdir(parents=True, exist_ok=True)
+    slugmap = topic_slug_map(topics)
+
+    def rel_of(p: Path) -> str:
+        try:
+            return p.relative_to(cfg.vault_root).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+    page_of = {t["key"]: cfg.topics / f"{slugmap[t['key']]}.md" for t in topics}
+    index: dict[str, tuple[Path, str]] = {}
+    for t in topics:
+        index[t["key"]] = (page_of[t["key"]], t["title"])
+        index[t["key"].replace(" ", "")] = (page_of[t["key"]], t["title"])
+
+    client = None if getattr(args, "no_llm", False) else ModelClient(cfg)
+    all_titles = [t["title"] for t in topics]
+    force = bool(getattr(args, "force", False))
+    dry = bool(getattr(args, "dry_run", False))
+    quiet = bool(getattr(args, "quiet", False))
+    started = time.time()
+    stats = {"processed": 0, "skipped": 0, "fallback": 0, "errors": 0,
+             "topics": len(topics), "tokens_in": 0, "tokens_out": 0}
+
+    for i, topic in enumerate(topics, 1):
+        selected = select_topic_sources(topic, docs, cfg.topic_sources)
+        if not selected:
+            if not quiet:
+                log(f"[{i}/{len(topics)}] {topic['title']}: sin fuentes, se omite")
+            continue
+        signature = topic_signature(topic, selected, cfg)
+        page = page_of[topic["key"]]
+        prev = state.topics.get(topic["key"]) or {}
+        if (not force and prev.get("signature") == signature and page.exists()
+                and prev.get("status") in ("ok", "fallback", "deterministic")):
+            stats["skipped"] += 1
+            continue
+        if dry:
+            log(f"[{i}/{len(topics)}] {topic['title']} ({topic['kind']}, "
+                f"{len(selected)} fuentes) -> {rel_of(page)} (dry-run)")
+            continue
+
+        current = read_text(page) if page.exists() else ""
+        res = None
+        error = None
+        used = False
+        tin = tout = 0
+        cache_key = sha256_text("topic|" + signature)
+        if client is not None:
+            cached = state.cache_get(cache_key) if not force else None
+            if cached:
+                res = cached.get("result")
+                used = True
+                usage = cached.get("usage") or {}
+                tin = int(usage.get("tokens_in") or 0)
+                tout = int(usage.get("tokens_out") or 0)
+            else:
+                try:
+                    known = [t for t in all_titles if t != topic["title"]]
+                    obj, mr = chat_json(client, topic_prompt(cfg, topic, selected, current,
+                                                             known),
+                                        max_tokens=2000, temperature=0.2)
+                    res = clean_topic_result(obj)
+                    used = True
+                    tin, tout = mr["tokens_in"], mr["tokens_out"]
+                    state.cache_put(cache_key, {"result": res, "usage": mr})
+                except Exception as e:
+                    error = str(e)[:400]
+                    stats["errors"] += 1
+                    log(f"[{i}/{len(topics)}] aviso: modelo falló en {topic['title']}: {error}")
+                    if getattr(args, "fail_fast", False):
+                        raise
+        if res is None:
+            res = deterministic_topic_result(topic, selected)
+            if error:
+                stats["fallback"] += 1
+
+        redactions: list[str] = []
+        for field in ("title", "summary"):
+            clean, warns = sanitize_text(str(res.get(field) or ""))
+            res[field] = clean
+            redactions += warns
+        for field in ("key_points", "contradictions", "open_questions"):
+            vals = []
+            for item in res.get(field) or []:
+                clean, warns = sanitize_text(str(item))
+                vals.append(clean)
+                redactions += warns
+            res[field] = vals
+
+        related: list[tuple[str, str]] = []
+        for title in res.get("relations") or []:
+            k = topic_key(title)
+            hit = index.get(k) or index.get(k.replace(" ", ""))
+            if not hit:
+                compact = k.replace(" ", "")
+                for cand_key, val in index.items():
+                    ck = cand_key.replace(" ", "")
+                    if len(ck) >= 4 and (ck in compact or compact in ck):
+                        hit = val
+                        break
+            if hit and hit[0] != page:
+                related.append((rel_of(hit[0]), hit[1]))
+        # deduplica relaciones
+        related = list(dict.fromkeys(related))
+
+        merged_tags: dict[str, str] = {}
+        for t in res.get("tags") or []:
+            merged_tags.setdefault(t.casefold(), t)
+        res["tags"] = list(merged_tags.values())[:10]
+
+        text = render_topic_page(cfg, topic, res, selected, related, used, error,
+                                 sorted(set(redactions)))
+        atomic_write(page, text)
+        old_page = prev.get("page")
+        if old_page and old_page != rel_of(page):
+            stale_page = cfg.vault_root / old_page
+            if stale_page.exists() and stale_page.parent == cfg.topics:
+                try:
+                    stale_page.unlink()
+                except OSError:
+                    pass
+        state.topics[topic["key"]] = {
+            "key": topic["key"], "title": res.get("title") or topic["title"],
+            "kind": topic["kind"], "page": rel_of(page), "sources": [d["rel"] for d in selected],
+            "signature": signature, "summary": res.get("summary") or "",
+            "tags": res.get("tags") or [], "updated": now_iso(),
+            "model": cfg.model if used else "deterministic",
+            "status": "ok" if used else ("fallback" if error else "deterministic"),
+            "tokens_in": tin if used else 0, "tokens_out": tout if used else 0,
+            "error": error, "redactions": sorted(set(redactions)),
+        }
+        stats["processed"] += 1
+        stats["tokens_in"] += tin
+        stats["tokens_out"] += tout
+        state.save()
+        log(f"[{i}/{len(topics)}] {topic['title']} ({topic['kind']}, "
+            f"{len(selected)} fuentes) -> {slugmap[topic['key']]} "
+            f"({'modelo' if used else ('fallback' if error else 'determinista')}, "
+            f"{time.time() - started:.0f}s)", quiet=quiet)
+
+    if not dry:
+        removed: list[str] = []
+        if not only and limit <= 0:
+            keep = {t["key"] for t in topics}
+            for key in list(state.topics):
+                if key in keep or key_df(docs, key) >= cfg.min_df:
+                    continue
+                meta = state.topics[key]
+                page = cfg.vault_root / (meta.get("page") or "")
+                if page.exists() and page.parent == cfg.topics:
+                    try:
+                        page.unlink()
+                    except OSError:
+                        pass
+                del state.topics[key]
+                removed.append(key)
+            if removed:
+                log(f"temas obsoletos eliminados: {len(removed)}", quiet=quiet)
+        write_topic_index(cfg, state)
+        log_append(cfg, "compile", f"{stats['processed']} temas",
+                   [f"fuentes: {len(docs)}", f"omitidos: {stats['skipped']}",
+                    f"eliminados: {len(removed)}",
+                    f"tokens: {stats['tokens_in']}/{stats['tokens_out']}"])
+        state.data["runs"].append({
+            "at": now_iso(), "seconds": round(time.time() - started, 1),
+            "stats": dict(stats), "model": cfg.model, "command": "compile",
+        })
+        state.data["runs"] = state.data["runs"][-20:]
+        state.save()
+
+    summary = {"ok": True, "seconds": round(time.time() - started, 1), **stats}
+    if getattr(args, "json", False):
+        emit_json(summary)
+    else:
+        print(f"Temas: {stats['processed']} procesados | {stats['skipped']} omitidos | "
+              f"{stats['fallback']} fallback | {stats['errors']} errores | "
               f"tokens: {stats['tokens_in']:,}/{stats['tokens_out']:,} | "
               f"{summary['seconds']}s")
     return 0
@@ -1417,10 +2257,14 @@ def cmd_build(cfg: Config, args) -> int:
     write_indexes(cfg, state, notes)
     graph = build_graph_data(cfg, notes, state)
     write_graph_page(cfg, graph)
+    if state.topics:
+        write_topic_index(cfg, state)
     if getattr(args, "json", False):
-        emit_json({"ok": True, "notes": len(state.notes), "edges": graph["stats"]["edges"]})
+        emit_json({"ok": True, "notes": len(state.notes), "topics": len(state.topics),
+                   "edges": graph["stats"]["edges"]})
     else:
-        print(f"Índices regenerados: {len(state.notes)} notas, {graph['stats']['edges']} enlaces")
+        print(f"Índices regenerados: {len(state.notes)} notas, "
+              f"{len(state.topics)} temas, {graph['stats']['edges']} enlaces")
     return 0
 
 
@@ -1486,6 +2330,54 @@ def cmd_lint(cfg: Config, args) -> int:
     for n in graph["stats"]["orphan_list"]:
         warnings["huérfanas"].append(n["path"])
 
+    # capa de conocimiento (temas/entidades)
+    for key, meta in state.topics.items():
+        page_rel = meta.get("page") or ""
+        page = cfg.vault_root / page_rel
+        if not page.exists():
+            errors["tema sin página"].append(key)
+            continue
+        try:
+            _, body = split_frontmatter(read_text(page))
+        except Exception:
+            errors["tema ilegible"].append(key)
+            continue
+        if not re.search(r"(?m)^## Fuentes\s*$", body):
+            warnings["tema sin fuentes"].append(key)
+        _, warns = sanitize_text(body)
+        if warns:
+            errors["posibles secretos"].append(f"{page_rel}: {', '.join(sorted(set(warns)))}")
+        for rel in meta.get("sources") or []:
+            if rel not in state.notes:
+                errors["fuente de tema ausente"].append(f"{key} -> {rel}")
+
+    if cfg.index_path.exists():
+        idx_text = read_text(cfg.index_path)
+        for key, meta in state.topics.items():
+            page_rel = meta.get("page") or ""
+            if not page_rel or not (cfg.vault_root / page_rel).exists():
+                continue
+            link = page_rel[:-3] if page_rel.endswith(".md") else page_rel
+            if f"[[{link}" not in idx_text:
+                warnings["tema fuera del índice"].append(key)
+    else:
+        warnings["índice ausente"].append(str(cfg.index_path))
+
+    if cfg.wiki.exists():
+        for page in cfg.wiki.rglob("*.md"):
+            try:
+                _, body = split_frontmatter(read_text(page))
+            except Exception:
+                continue
+            _, warns = sanitize_text(body)
+            if warns:
+                try:
+                    rel_page = page.relative_to(cfg.vault_root).as_posix()
+                except ValueError:
+                    rel_page = str(page)
+                errors["posibles secretos"].append(
+                    f"{rel_page}: {', '.join(sorted(set(warns)))}")
+
     total_e = sum(len(v) for v in errors.values())
     total_w = sum(len(v) for v in warnings.values())
     if getattr(args, "json", False):
@@ -1511,6 +2403,8 @@ def cmd_lint(cfg: Config, args) -> int:
             lines.append(f"\n## AVISO: {title} ({len(items)})\n\n")
             lines += [f"- {x}\n" for x in items[:50]]
         atomic_write(cfg.wiki / "_lint.md", "".join(lines))
+        log_append(cfg, "lint", f"{total_e} errores, {total_w} avisos",
+                   [f"{t}: {len(v)}" for t, v in list(errors.items())[:8]])
     return 1 if (getattr(args, "strict", False) and total_e) else 0
 
 
@@ -1614,6 +2508,8 @@ def cmd_quality(cfg: Config, args) -> int:
         lines = [f"# Calidad\n\nGenerado: {now_iso()}\n\nMedia: {avg}/100\n\n"]
         lines += [f"- {r['score']:3d} — [[{link_target(cfg, r['wiki'] or '')}|{r['title']}]] ({r['status']})\n" for r in rows[:50]]
         atomic_write(cfg.wiki / "_quality.md", "".join(lines))
+        log_append(cfg, "quality", f"media {avg}/100",
+                   [f"páginas: {len(rows)}", f"juez: {len(judged)}"])
     return 0
 
 
@@ -1650,6 +2546,46 @@ def bm25(docs: list[dict], query: str, top_k: int) -> list[tuple[float, dict]]:
     return scored[:top_k]
 
 
+def save_analysis(cfg: Config, state: State, question: str, answer: str,
+                  sources: list[dict], title: str | None = None,
+                  model: str | None = None) -> str:
+    cfg.analyses.mkdir(parents=True, exist_ok=True)
+    title = (title or question).strip()[:120]
+    slug = slugify(title)
+    page = cfg.analyses / f"{slug}.md"
+    if page.exists():
+        slug = f"{slug}-{sha256_text(question)[:6]}"
+        page = cfg.analyses / f"{slug}.md"
+    clean, redactions = sanitize_text(answer)
+    fm = {
+        "title": title, "kind": "analysis", "question": question,
+        "sources": [s["path"] for s in sources],
+        "updated": now_iso(), "model": model or cfg.model,
+        "generator": f"{APP} {VERSION}",
+    }
+    if redactions:
+        fm["redactions"] = sorted(set(redactions))
+    front = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip() if yaml else json.dumps(fm, ensure_ascii=False, indent=2)
+    out = [f"---\n{front}\n---\n", f"# {title}\n", f"**Pregunta:** {question}\n\n",
+           clean.strip() + "\n\n## Fuentes\n"]
+    for s in sources:
+        out.append(f"- [[{link_target(cfg, s['path'])}|{s['title']}]]\n")
+    atomic_write(page, "".join(out))
+    try:
+        rel = page.relative_to(cfg.vault_root).as_posix()
+    except ValueError:
+        rel = page.as_posix()
+    state.data.setdefault("analyses", {})[slug] = {
+        "title": title, "page": rel, "question": question,
+        "sources": [s["path"] for s in sources], "updated": now_iso(),
+        "redactions": sorted(set(redactions)),
+    }
+    write_topic_index(cfg, state)
+    log_append(cfg, "query", title, [f"guarda: {rel}"])
+    state.save()
+    return rel
+
+
 def cmd_query(cfg: Config, args) -> int:
     question = " ".join(getattr(args, "question", [])).strip()
     if not question:
@@ -1657,17 +2593,49 @@ def cmd_query(cfg: Config, args) -> int:
     notes = source_notes(cfg)
     state = State(cfg.work) if (cfg.work / "manifest.json").exists() else State(cfg.work)
     idx = LinkIndex(notes)
+    layer = getattr(args, "layer", "all") or "all"
     docs = []
-    for n in notes:
-        meta = state.notes.get(n.rel) or {}
-        summary = meta.get("summary") or ""
-        title = meta.get("title") or n.title
-        tokens = tokenize(title) * 3 + [t.casefold() for t in n.tags] * 2
-        tokens += tokenize(" ".join(h for _, h in n.headings))
-        tokens += tokenize(n.body)
-        docs.append({"note": n, "tokens": tokens, "summary": summary, "title": title})
+    if layer in ("all", "topics"):
+        for key, meta in state.topics.items():
+            page = cfg.vault_root / (meta.get("page") or "")
+            if not page.exists():
+                continue
+            try:
+                _, body = split_frontmatter(read_text(page))
+            except Exception:
+                continue
+            title = meta.get("title") or key
+            tags = meta.get("tags") or []
+            tokens = tokenize(title) * 3 + [str(t).casefold() for t in tags] * 2
+            tokens += tokenize(body)
+            docs.append({"layer": "topic", "path": meta.get("page"),
+                         "title": title, "tags": tags, "body": body,
+                         "summary": meta.get("summary") or "", "tokens": tokens})
+    if layer in ("all", "sources"):
+        for n in notes:
+            meta = state.notes.get(n.rel) or {}
+            summary = meta.get("summary") or ""
+            title = meta.get("title") or n.title
+            tokens = tokenize(title) * 3 + [t.casefold() for t in n.tags] * 2
+            tokens += tokenize(" ".join(h for _, h in n.headings))
+            tokens += tokenize(n.body)
+            docs.append({"layer": "source", "path": n.rel, "title": title,
+                         "tags": n.tags, "body": n.body, "summary": summary,
+                         "tokens": tokens})
+    if not docs:
+        if getattr(args, "json", False):
+            emit_json({"answer": "", "sources": [], "message": "sin resultados"})
+        else:
+            print("sin resultados")
+        return 0
     top_k = int(getattr(args, "top_k", 0) or cfg.top_k)
-    scored = bm25(docs, question, top_k)
+    raw = bm25(docs, question, max(top_k * 3, top_k))
+    scored = sorted(((s * (1.35 if d["layer"] == "topic" else 1.0), d)
+                     for s, d in raw), key=lambda x: -x[0])
+    if scored:
+        top = scored[0][0]
+        filtered = [x for x in scored if x[0] >= top * 0.4][:top_k]
+        scored = filtered if len(filtered) >= min(3, len(scored)) else scored[:top_k]
     if not scored:
         if getattr(args, "json", False):
             emit_json({"answer": "", "sources": [], "message": "sin resultados"})
@@ -1676,17 +2644,23 @@ def cmd_query(cfg: Config, args) -> int:
         return 0
     selected = [d for _, d in scored]
     if (getattr(args, "expand", None) is not False) and cfg.expand_links:
-        seen = {d["note"].rel for d in selected}
+        seen = {d["path"] for d in selected}
         extra = []
+        by_path = {d["path"]: d for d in docs}
         for d in list(selected):
-            for l in d["note"].links:
+            if d["layer"] != "source":
+                continue
+            note = idx.by_rel.get(d["path"])
+            if not note:
+                continue
+            for l in note.links:
                 if l.embedded:
                     continue
                 for hit in idx.resolve(l.target)[0]:
-                    if hit not in seen:
+                    if hit not in seen and hit in by_path:
                         seen.add(hit)
-                        extra.append(next((x for x in docs if x["note"].rel == hit), None))
-        selected += [x for x in extra if x][:top_k]
+                        extra.append(by_path[hit])
+        selected += extra[:top_k]
 
     qterms = set(tokenize(question))
 
@@ -1702,10 +2676,9 @@ def cmd_query(cfg: Config, args) -> int:
     ctx = []
     used = 0
     for d in selected:
-        n = d["note"]
-        block = (f"## {d['title']}\n"
-                 f"ruta: {n.rel}\netiquetas: {', '.join(n.tags)}\n"
-                 f"{d['summary']}\n\n{snippet(n.body)}\n")
+        block = (f"## [{d['layer']}] {d['title']}\n"
+                 f"ruta: {d['path']}\netiquetas: {', '.join(str(t) for t in d['tags'])}\n"
+                 f"{d['summary']}\n\n{snippet(d['body'])}\n")
         if used + len(block) > budget:
             block = block[: max(0, budget - used)]
         if not block:
@@ -1713,24 +2686,33 @@ def cmd_query(cfg: Config, args) -> int:
         ctx.append(block)
         used += len(block)
 
-    sources = [{"path": d["note"].rel, "title": d["title"], "score": round(s, 3)}
-               for s, d in scored]
+    sources = [{"path": d["path"], "title": d["title"], "layer": d["layer"],
+                "score": round(s, 3)} for s, d in scored]
     if getattr(args, "no_llm", False):
         if getattr(args, "json", False):
             emit_json({"answer": "", "sources": sources})
         else:
             for s, d in scored:
-                print(f"{s:7.2f}  {d['title']}  ({d['note'].rel})")
-                print("        " + re.sub(r"\s+", " ", d["note"].body)[:220])
+                print(f"{s:7.2f}  [{d['layer']}] {d['title']}  ({d['path']})")
+                print("        " + re.sub(r"\s+", " ", d["body"])[:220])
         return 0
 
     client = ModelClient(cfg)
     messages = [
         {"role": "system", "content": f"Responde en {cfg.language} usando solo el contexto. "
-         "Cita las notas con [[ruta|título]]. Si no hay información suficiente, dilo."},
+         "Prioriza las páginas [topic] (conocimiento sintetizado) y usa [source] como "
+         "evidencia. Cita con [[ruta|título]]. No describas las fuentes como personales "
+         "o internas ni comentes el proceso: responde directamente. Sé completo pero "
+         "conciso (máx. ~500 palabras) y termina siempre las frases. Si no hay "
+         "información suficiente, dilo."},
         {"role": "user", "content": "Contexto:\n\n" + "\n".join(ctx) + f"\n\nPregunta: {question}"},
     ]
-    mr = client.chat(messages, max_tokens=min(cfg.max_tokens, 700))
+    mr = client.chat(messages, max_tokens=max(cfg.max_tokens, 1400))
+    if getattr(args, "save", False):
+        rel = save_analysis(cfg, state, question, mr["text"], sources,
+                            title=getattr(args, "title", None))
+        if not getattr(args, "json", False):
+            print(f"\nGuardado en: {rel}", file=sys.stderr)
     if getattr(args, "json", False):
         emit_json({"answer": mr["text"], "sources": sources,
                    "tokens_in": mr["tokens_in"], "tokens_out": mr["tokens_out"]})
@@ -1742,13 +2724,88 @@ def cmd_query(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_redact(cfg: Config, args) -> int:
+    pages = set()
+    for base in (cfg.wiki, cfg.topics, cfg.analyses):
+        if base.exists():
+            pages.update(base.rglob("*.md"))
+    findings = []
+    changed = 0
+    for page in sorted(pages):
+        try:
+            rel = page.relative_to(cfg.vault_root).as_posix()
+        except ValueError:
+            rel = str(page)
+        text = read_text(page)
+        front, body = split_frontmatter_text(text)
+        clean_body, warns = sanitize_text(body)
+        if not warns:
+            continue
+        findings.append((rel, sorted(set(warns))))
+        if getattr(args, "apply", False):
+            atomic_write(page, front + clean_body)
+            changed += 1
+    if getattr(args, "apply", False) and findings:
+        state = State(cfg.work)
+        dirty = 0
+
+        def clean_value(value):
+            clean, _ = sanitize_text(str(value))
+            return clean
+
+        def clean_meta(meta: dict) -> None:
+            nonlocal dirty
+            for field in ("title", "summary", "category"):
+                if isinstance(meta.get(field), str):
+                    new = clean_value(meta[field])
+                    if new != meta[field]:
+                        meta[field] = new
+                        dirty += 1
+            for field in ("key_points", "entities"):
+                values = meta.get(field)
+                if isinstance(values, list):
+                    new = [clean_value(v) for v in values]
+                    if new != values:
+                        meta[field] = new
+                        dirty += 1
+
+        for meta in state.notes.values():
+            clean_meta(meta)
+        for meta in state.topics.values():
+            clean_meta(meta)
+        for meta in state.data.get("analyses", {}).values():
+            clean_meta(meta)
+        if dirty:
+            state.save()
+        log_append(cfg, "redact", f"{changed} páginas",
+                   [f"{r}: {', '.join(w)}" for r, w in findings[:15]] +
+                   [f"manifiesto: {dirty} campos"])
+    if getattr(args, "json", False):
+        emit_json({"pages": len(pages), "findings": len(findings),
+                   "changed": changed,
+                   "details": [{"page": r, "patterns": w} for r, w in findings]})
+    else:
+        print(f"Redact: {len(findings)} páginas con patrones sensibles "
+              f"de {len(pages)} revisadas; {changed} modificadas")
+        for rel, warns in findings[:15]:
+            print(f"  - {rel}: {', '.join(warns)}")
+        if findings and not getattr(args, "apply", False):
+            print("Usa --apply para redactar.")
+    return 1 if (getattr(args, "strict", False) and findings) else 0
+
+
 def cmd_status(cfg: Config, args) -> int:
     notes = source_notes(cfg)
     state = State(cfg.work) if (cfg.work / "manifest.json").exists() else State(cfg.work)
     generated = sum(1 for m in state.notes.values() if m.get("status") in ("ok", "fallback", "deterministic"))
     last = state.data.get("runs", [])[-1] if state.data.get("runs") else None
+    topics = sum(1 for m in state.topics.values()
+                 if (cfg.vault_root / (m.get("page") or "")).exists())
+    analyses = sum(1 for m in state.data.get("analyses", {}).values()
+                   if (cfg.vault_root / (m.get("page") or "")).exists())
     data = {"config": str(cfg.path), "source": str(cfg.source), "notes": len(notes),
             "generated": generated, "coverage": round(100 * generated / len(notes), 1) if notes else 0,
+            "topics": topics, "analyses": analyses,
             "model": cfg.model, "endpoint": api_base(cfg.base_url), "last_run": last}
     if getattr(args, "json", False):
         emit_json(data)
@@ -1758,7 +2815,10 @@ def cmd_status(cfg: Config, args) -> int:
         print(f"source: {cfg.source} ({len(notes)} notas)")
         print(f"wiki:   {cfg.wiki}")
         print(f"modelo: {cfg.model} @ {api_base(cfg.base_url)}")
-        print(f"wiki:   {generated}/{len(notes)} ({data['coverage']}%)")
+        print(f"wiki:   {generated}/{len(notes)} fuentes ({data['coverage']}%) | "
+              f"{topics} temas | {analyses} análisis")
+        print(f"índice: {cfg.index_path}")
+        print(f"log:    {cfg.log_path}")
         if last:
             print(f"última: {last.get('at')} — {last.get('stats', {}).get('processed', 0)} procesadas")
     return 0
@@ -1795,6 +2855,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fail-fast", action="store_true")
     s.set_defaults(func=cmd_ingest)
 
+    s = sub.add_parser("compile", parents=[common],
+                       help="sintetiza temas/entidades desde los resúmenes")
+    s.add_argument("--limit", type=int, default=0)
+    s.add_argument("--only", action="append", default=[])
+    s.add_argument("--force", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--no-llm", action="store_true")
+    s.add_argument("--fail-fast", action="store_true")
+    s.set_defaults(func=cmd_compile)
+
     s = sub.add_parser("build", parents=[common], help="regenera índices y grafo")
     s.set_defaults(func=cmd_build)
 
@@ -1804,6 +2874,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-llm", action="store_true")
     s.add_argument("--expand", action=argparse.BooleanOptionalAction, default=None)
     s.add_argument("--max-context-chars", type=int, default=0)
+    s.add_argument("--layer", choices=("all", "topics", "sources"), default="all")
+    s.add_argument("--save", action="store_true", help="guarda la respuesta como página")
+    s.add_argument("--title", default=None)
     s.set_defaults(func=cmd_query)
 
     s = sub.add_parser("lint", parents=[common], help="comprueba estructura y enlaces")
@@ -1826,6 +2899,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--max-nodes", type=int, default=120)
     s.set_defaults(func=cmd_graph)
 
+    s = sub.add_parser("redact", parents=[common],
+                       help="detecta/redacta secretos en páginas generadas")
+    s.add_argument("--apply", action="store_true")
+    s.add_argument("--strict", action="store_true")
+    s.set_defaults(func=cmd_redact)
+
     s = sub.add_parser("status", parents=[common], help="estado resumido")
     s.set_defaults(func=cmd_status)
 
@@ -1846,7 +2925,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args)
         # ingest/build escriben el manifiesto: un solo proceso a la vez.
-        if args.command in ("ingest", "build") and not getattr(args, "dry_run", False):
+        writes = (args.command in ("ingest", "compile", "build")
+                  or (args.command == "query" and getattr(args, "save", False)))
+        if writes and not getattr(args, "dry_run", False):
             with Lock(cfg.work):
                 return int(args.func(cfg, args) or 0)
         return int(args.func(cfg, args) or 0)

@@ -44,6 +44,16 @@ ingest:
   limit: 0              # 0 = todas
   skip_unchanged: true  # no re-resume notas cuyo contenido no cambió
 
+compile:
+  min_df: 3                 # un tema debe aparecer en >= N fuentes
+  max_topics: 60
+  sources_per_topic: 8
+  max_chars: 12000          # contexto total por tema
+  exclude_sources:          # prefijos de ruta que no alimentan la wiki
+    - "Vacaciones"
+    - "Perfil Laboral"
+    - "copilot"
+
 query:
   top_k: 8
   expand_links: true
