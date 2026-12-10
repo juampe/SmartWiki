@@ -1,13 +1,13 @@
-# smartwiki.yaml — configuración del vault y del modelo
+# smartwiki.yaml — vault and model configuration
 #
-# Rutas relativas al directorio de este fichero (Tools/).
-# Todos los valores admiten ${VAR} o ${VAR:-default}.
+# Paths are relative to the directory containing this file (Tools/).
+# Every value supports ${VAR} or ${VAR:-default}.
 
 vault:
-  root: ".."            # raíz del repositorio (el directorio padre de Tools/)
-  source: "Source"      # notas de entrada
-  wiki: "Wiki"          # páginas generadas
-  work: ".smartwiki"    # manifiesto, caché y logs (no versionar)
+  root: ".."            # repository root (the parent directory of Tools/)
+  source: "Source"      # input notes
+  wiki: "Wiki"          # generated pages
+  work: ".smartwiki"    # manifest, cache, and logs (do not version)
 
   include:
     - "**/*.md"
@@ -21,9 +21,9 @@ vault:
     - "**/*.excalidraw.md"
 
 model:
-  # Endpoint OpenAI-compatible. Cualquier servidor compatible sirve:
+  # OpenAI-compatible endpoint. Any compatible server works:
   # llama.cpp, vLLM, Ollama (/v1), OpenRouter, etc.
-  base_url: "${SMARTWIKI_BASE_URL:-http://llama.eraser:8080/v1}"
+  base_url: "${SMARTWIKI_BASE_URL:-http://localhost:8080/v1}"
   model: "${SMARTWIKI_MODEL:-qwen4-35b-a3b}"
   api_key: "${SMARTWIKI_API_KEY:-}"
 
@@ -32,26 +32,29 @@ model:
   timeout: 300
   retries: 2
 
-  # Desactiva el "thinking" del modelo (respuestas más rápidas y JSON estable).
-  # Si tu servidor no lo soporta, deja el bloque vacío.
+  # Disable model "thinking" (faster responses and stable JSON).
+  # If your server does not support it, leave the block empty.
   extra_body:
     chat_template_kwargs:
       enable_thinking: false
 
+# Language of generated summaries, topics, and answers (es, en, ...).
+language: "en"
+
 ingest:
-  max_chars: 24000      # recorta notas largas antes de enviarlas
-  min_chars: 40         # umbral de aviso para notas casi vacías
-  limit: 0              # 0 = todas
-  skip_unchanged: true  # no re-resume notas cuyo contenido no cambió
+  max_chars: 24000      # truncate long notes before sending them
+  min_chars: 40         # warning threshold for nearly empty notes
+  limit: 0              # 0 = all
+  skip_unchanged: true  # do not re-summarize notes whose content did not change
 
 compile:
-  min_df: 3                 # un tema debe aparecer en >= N fuentes
+  min_df: 3                 # a topic must appear in >= N sources
   max_topics: 60
   sources_per_topic: 8
-  max_chars: 12000          # contexto total por tema
-  exclude_sources:          # prefijos de ruta que no alimentan la wiki
-    - "Vacaciones"
-    - "Perfil Laboral"
+  max_chars: 12000          # total context per topic
+  exclude_sources:          # path prefixes that do not feed the wiki
+    - "Vacations"
+    - "Job Profile"
     - "copilot"
 
 query:
@@ -60,4 +63,4 @@ query:
   max_context_chars: 14000
 
 quality:
-  judge_sample: 0       # >0: usa el modelo para evaluar N páginas
+  judge_sample: 0       # >0: use the model to judge N pages

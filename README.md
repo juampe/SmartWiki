@@ -1,154 +1,157 @@
 # SmartWiki
 
-Wiki personal que se construye y se mantiene a partir de notas Markdown
-(Obsidian), combinando una parte **determinista** con un **modelo local**.
+A personal wiki that is built and maintained from Markdown notes (Obsidian),
+combining a **deterministic** pipeline with a **local model**.
 
-La idea es la de [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f):
-en vez de recuperar trozos de documentos en cada pregunta (RAG), el modelo
-**compila el conocimiento una vez** en una wiki persistente, interconectada y
-acumulativa. Cada fuente nueva actualiza los resúmenes y las páginas de
-conceptos y entidades; cada pregunta útil se puede archivar como página. El
-conocimiento no se redescubre: se mantiene.
+The idea comes from [LLM Wiki](Tools/LLMWiki.md) (an archived copy of Andrej
+Karpathy's gist lives in `Tools/LLMWiki.md`):
+instead of retrieving document chunks on every question (RAG), the model
+**compiles knowledge once** into a persistent, interconnected, cumulative wiki.
+Every new source updates the summaries and the concept/entity pages; every
+useful question can be archived as a page. Knowledge is not rediscovered, it is
+maintained.
 
-SmartWiki lleva esa idea a un proceso reproducible y barato:
+SmartWiki turns that idea into a reproducible, cheap process:
 
-- Lo mecánico (escanear, enlazar, indexar, buscar, medir) es determinista.
-- El modelo local solo sintetiza: resúmenes, ideas clave, entidades, temas,
-  relaciones y respuestas.
-- Todo queda en disco: manifiesto, caché y páginas Markdown normales.
+- Mechanical work (scanning, linking, indexing, searching, measuring) is
+  deterministic.
+- The local model only synthesizes: summaries, key points, entities, topics,
+  relations, and answers.
+- Everything stays on disk: manifest, cache, and plain Markdown pages.
 
-## Capas
+## Layers
 
 ```
-Source/                    notas originales (inmutables)
+Source/                    original notes (immutable)
 Wiki/
-  <slug>.md                resumen por fuente
-  Topics/                  conceptos y entidades (varias fuentes)
-  Analyses/                preguntas respondidas y archivadas
-  index.md                 catálogo del conocimiento
-  log.md                   registro cronológico
-  _sources.md              catálogo de resúmenes por fuente
-  _tags.md                 índice por etiqueta
-  _graph.md                grafo (hubs, huérfanas, Mermaid)
-  _lint.md / _quality.md   informes
-.smartwiki/                manifiesto, caché y bloqueo (no versionar)
+  <slug>.md                summary per source
+  Topics/                  concepts and entities (multiple sources)
+  Analyses/                answered and archived questions
+  index.md                 knowledge catalog
+  log.md                   chronological log
+  _sources.md              catalog of source summaries
+  _tags.md                 tag index
+  _graph.md                graph (hubs, orphans, Mermaid)
+  _lint.md / _quality.md   reports
+.smartwiki/                manifest, cache, and lock (not versioned)
 ```
 
-`Source/` es la verdad; `Wiki/` es la capa que escribe el modelo. No mezcles la
-wiki generada con una wiki manual: usa una carpeta propia (`Wiki/SmartWiki/` en
-un vault real).
+`Source/` is the truth; `Wiki/` is the layer written by the tool. Do not mix the
+generated wiki with a manual one: use a dedicated folder (`Wiki/SmartWiki/` in a
+real vault).
 
-## Requisitos
+## Requirements
 
-- Python 3.10+ (probado con 3.14).
+- Python 3.10+ (tested with 3.14).
 - `PyYAML`.
-- Un endpoint OpenAI-compatible (por defecto `http://llama.eraser:8080/v1`).
-  No es obligatorio: `--no-llm` funciona sin modelo.
+- An OpenAI-compatible endpoint (default `http://localhost:8080/v1`; override
+  it in `Tools/smartwiki.yaml`). It is optional: `--no-llm` works without a
+  model.
 
-## Inicio rápido
+## Quick start
 
 ```bash
-./Tools/smartwiki doctor          # entorno, rutas y endpoint
-./Tools/smartwiki metrics         # estadísticas del vault
+./Tools/smartwiki doctor          # environment, paths, and endpoint
+./Tools/smartwiki metrics         # vault statistics
 ./Tools/smartwiki ingest --limit 10
 ./Tools/smartwiki compile --limit 5
 ./Tools/smartwiki build
 ./Tools/smartwiki lint --write
 ./Tools/smartwiki quality --write
-./Tools/smartwiki query "¿qué sé de OpenWrt?"
+./Tools/smartwiki query "what do I know about OpenWrt?"
 ```
 
-Para copiar un vault Obsidian existente a `Source/`, respeta la estructura de
-carpetas y excluye `AGENTS.md`, `.obsidian/`, adjuntos y la propia wiki.
+To copy an existing Obsidian vault into `Source/`, keep its folder structure and
+exclude `AGENTS.md`, `.obsidian/`, attachments, and the generated wiki itself.
 
-## Comandos
+## Commands
 
-| Comando | Qué hace |
+| Command | What it does |
 |---|---|
-| `ingest` | Resume cada fuente y genera/actualiza su página. Reanudable. |
-| `compile` | Sintetiza temas y entidades a partir de los resúmenes. |
-| `build` | Regenera índices, etiquetas, grafo y catálogo sin llamar al modelo. |
-| `query` | Búsqueda BM25 sobre temas y fuentes + respuesta con citas. |
-| `redact` | Detecta (o aplica) redacción de secretos en páginas generadas. |
-| `lint` | Enlaces rotos, páginas obsoletas/ausentes, huérfanas, secretos. |
-| `quality` | Puntuación heurística (0–100) y juez opcional. |
-| `metrics` | Notas, palabras, enlaces, etiquetas, grafo, cobertura. |
-| `graph` | Exporta el grafo en `json`, `dot` o `mermaid`. |
-| `status` | Estado resumido y última ejecución. |
-| `config` | Configuración resuelta (sin secretos). |
-| `doctor` | Comprueba rutas, permisos y endpoint. |
+| `ingest` | Summarizes each source and creates/updates its page. Resumable. |
+| `compile` | Synthesizes topics and entities from the summaries. |
+| `build` | Regenerates indexes, tags, graph, and catalog without calling the model. |
+| `query` | BM25 search over topics and sources + cited answer. |
+| `redact` | Detects (or applies) secret redaction in generated pages. |
+| `lint` | Broken links, stale/missing pages, orphans, secrets. |
+| `quality` | Heuristic score (0–100) and optional model judge. |
+| `metrics` | Notes, words, links, tags, graph, coverage. |
+| `graph` | Exports the graph as `json`, `dot`, or `mermaid`. |
+| `status` | Summary state and last run. |
+| `config` | Resolved configuration (without secrets). |
+| `doctor` | Checks paths, permissions, and endpoint. |
 
-Opciones útiles de `ingest` y `compile`:
+Useful options for `ingest` and `compile`:
 
 ```bash
---limit N        # procesa solo las N primeras
---only 'patrón'  # filtra por ruta, título o tema (repetible)
---dry-run        # enseña qué haría
---no-llm         # resultado determinista, sin modelo
---force          # ignora caché y manifiesto
---fail-fast      # aborta al primer fallo del modelo
+--limit N        # process only the first N items
+--only 'pattern' # filter by path, title, or topic (repeatable)
+--dry-run        # show what would be done
+--no-llm         # deterministic result, no model
+--force          # ignore cache and manifest
+--fail-fast      # abort on the first model failure
 ```
 
-`ingest` guarda el manifiesto tras **cada nota**, así que se puede cortar con
-Ctrl-C y relanzar: las notas ya procesadas se omiten (`skip_unchanged: true`).
-`compile` hace lo mismo con los temas: solo regenera los que cambiaron de
-fuentes, y pasa la página actual al modelo para que la actualice en vez de
-duplicarla.
+`ingest` saves the manifest after **every note**, so it can be interrupted with
+Ctrl-C and resumed: already processed notes are skipped (`skip_unchanged: true`).
+`compile` does the same for topics: it only regenerates those whose sources
+changed and passes the current page to the model so it updates it instead of
+duplicating it.
 
-## Flujo de trabajo
+## Workflow
 
-1. **Ingesta por fuentes.** `ingest` escribe un resumen por nota, actualiza el
-   catálogo y añade una entrada al log. Un fallo del modelo no pierde la nota:
-   se guarda un resumen determinista marcado `fallback`.
-2. **Compilación de conocimiento.** `compile` detecta temas y entidades
-   recurrentes (etiquetas + entidades de los resúmenes), selecciona las fuentes
-   más relevantes y pide al modelo una página de síntesis. Las páginas incluyen
-   ideas clave, relaciones, contradicciones, preguntas abiertas y fuentes.
-3. **Consulta.** `query` busca en las dos capas, prioriza las páginas de tema y
-   cita las fuentes. Con `--save` archiva la respuesta en `Analyses/` y la añade
-   al índice y al log.
-4. **Mantenimiento.** `build`, `lint`, `quality` y `redact` no gastan GPU.
+1. **Source ingestion.** `ingest` writes one summary per note, updates the
+   catalog, and appends a log entry. A model failure does not lose the note: a
+   deterministic summary is saved and marked `fallback`.
+2. **Knowledge compilation.** `compile` detects recurring topics and entities
+   (tags + entities from the summaries), selects the most relevant sources, and
+   asks the model for a synthesis page. Pages include key ideas, relations,
+   contradictions, open questions, and sources.
+3. **Querying.** `query` searches both layers, prioritizes topic pages, and cites
+   the sources. With `--save` it archives the answer in `Analyses/` and adds it
+   to the index and log.
+4. **Maintenance.** `build`, `lint`, `quality`, and `redact` do not use the GPU.
 
-Evita lanzar la ingesta completa desde una sesión de agente con muchos
-subagentes: multiplica tokens y horas de GPU. Mejor un proceso único y
-secuencial contra el endpoint (o la API directa, como hace SmartWiki).
+Avoid running the full ingestion from an agent session with many subagents: it
+multiplies tokens and GPU hours. Prefer a single sequential process against the
+endpoint (or the direct API, as SmartWiki does).
 
-## Configuración
+## Configuration
 
-Todo vive en `Tools/smartwiki.yaml`. Las rutas son relativas a `Tools/`.
+Everything lives in `Tools/smartwiki.yaml`. Paths are relative to `Tools/`.
 
-Variables de entorno:
+Environment variables:
 
 ```bash
-SMARTWIKI_CONFIG=/ruta/a/otro.yaml
+SMARTWIKI_CONFIG=/path/to/another.yaml
 SMARTWIKI_BASE_URL=http://host:8080/v1
-SMARTWIKI_MODEL=mi-modelo
+SMARTWIKI_MODEL=my-model
 SMARTWIKI_API_KEY=...
 ```
 
-El endpoint se normaliza solo: acepta `host:puerto`, `.../v1` o
+The endpoint is normalized automatically: it accepts `host:port`, `.../v1`, or
 `.../v1/chat/completions`.
 
-Bloque `compile`:
+`compile` block:
 
 ```yaml
 compile:
-  min_df: 3                 # un tema debe aparecer en >= N fuentes
+  min_df: 3                 # a topic must appear in >= N sources
   max_topics: 60
   sources_per_topic: 8
-  max_chars: 12000          # contexto total por tema
-  exclude_sources:          # prefijos que no alimentan la wiki
-    - "Vacaciones"
-    - "Perfil Laboral"
+  max_chars: 12000          # total context per topic
+  exclude_sources:          # path prefixes that do not feed the wiki
+    - "Vacations"
+    - "Job Profile"
 ```
 
-Si `Wiki` se llama `Sources`, los temas se crean al mismo nivel
-(`Wiki/Topics`). En cualquier otro caso, dentro de la propia carpeta wiki.
+If `Wiki` is called `Sources`, topics are created at the same level
+(`Wiki/Topics`). In any other case, they live inside the wiki folder itself.
 
-### Modelo local
+### Local model
 
-Con llama.cpp y un modelo con *thinking* (Qwen3, Qwen4, etc.) conviene
-desactivarlo para que el JSON sea estable y rápido:
+With llama.cpp and a model that supports *thinking* (Qwen3, Qwen4, etc.), it is
+best to disable it so JSON stays stable and fast:
 
 ```yaml
 model:
@@ -157,59 +160,65 @@ model:
       enable_thinking: false
 ```
 
-Para el `run` local de Qwen4 se midió ~36–50 tok/s de decode y ~9–12 s por nota
-de tamaño medio (≈450 tokens de salida). Un vault de ~330 notas tarda alrededor
-de una hora en una sola pasada; los reintentos son baratos porque hay caché.
+For the local Qwen4 `run`, decode was measured at ~36–50 tok/s and ~9–12 s per
+medium-sized note (≈450 output tokens). A vault with ~330 notes takes around an
+hour in a single pass; retries are cheap because of the cache.
 
-## Salida y convenciones
+### Output language
 
-Cada página de fuente incluye frontmatter (`source`, `source_hash`, `tags`,
-`model`, `generated`), resumen, puntos clave, entidades, etiquetas, conexiones,
-relacionadas y enlace a la fuente.
+`language` controls the language of generated summaries, topics, and answers
+(`es`, `en`, …). Page section headings are localized for Spanish and English;
+the command-line output is always English.
 
-Cada página de tema o entidad incluye `kind` (`concept` o `entity`), `sources`,
-`source_count`, `summary`, ideas clave, relaciones, contradicciones, preguntas
-abiertas y la lista de fuentes. Las páginas de análisis añaden `question`.
+## Output and conventions
 
-`index.md` es el catálogo de conocimiento: enlaces, resumen de una línea y
-agrupación por conceptos, entidades y análisis. `log.md` es cronológico y usa
-prefijos estables (`## [fecha] acción | título`), de modo que se puede filtrar
-con `grep`. Ambas cosas siguen la convención de LLM Wiki.
+Each source page includes frontmatter (`source`, `source_hash`, `tags`, `model`,
+`generated`), a summary, key points, entities, tags, connections, related notes,
+and a link to the source.
 
-El **esquema** para agentes vive en `Wiki/SmartWiki/AGENTS.md`: capas,
-convenciones de frontmatter, comandos y reglas editoriales. Es el equivalente al
-`CLAUDE.md`/`AGENTS.md` que propone el patrón.
+Each topic or entity page includes `kind` (`concept` or `entity`), `sources`,
+`source_count`, `summary`, key ideas, relations, contradictions, open questions,
+and the source list. Analysis pages add `question`.
 
-Los enlaces a fuentes apuntan a las notas originales de `Source/`, no a las
-páginas generadas: así el grafo y la navegación siempre llevan al texto
-completo. El catálogo de fuentes agrupa por la primera carpeta significativa
-(saltándose la carpeta envolvente común, si existe).
+`index.md` is the knowledge catalog: links, a one-line summary, and grouping by
+concepts, entities, and analyses. `log.md` is chronological and uses stable
+prefixes (`## [date] action | title`), so it can be filtered with `grep`. Both
+follow the LLM Wiki convention.
 
-## Privacidad
+The **schema** for agents lives in `Wiki/SmartWiki/AGENTS.md`: layers,
+frontmatter conventions, commands, and editorial rules. It is the equivalent of
+the `CLAUDE.md`/`AGENTS.md` proposed by the pattern.
 
-Antes de escribir, SmartWiki redacta patrones evidentes: claves privadas,
-`password=`/`token=`, emails, IPs, MACs, URLs con credenciales y hashes largos.
-`redact` revisa las páginas ya generadas y `--apply` las corrige. `lint` marca
-cualquier resto como error. Aun así, es una heurística: revisa la salida antes
-de publicarla.
+Links to sources point to the original notes in `Source/`, not to the generated
+pages: the graph and navigation always lead to the full text. The source catalog
+groups by the first meaningful folder (skipping the common wrapper folder, if
+any).
 
-## Diseño
+## Privacy
 
-- **Manifiesto** (`.smartwiki/manifest.json`): hash, slug, metadatos, temas,
-  análisis y tokens. Base de la reanudación y de la detección de obsoletas.
-- **Caché** (`.smartwiki/cache/`): respuesta del modelo indexada por hash de
-  contenido + ruta + título + prompt + modelo. Incluir ruta y título evita que
-  dos notas con el mismo texto (por ejemplo, vacías) compartan resultado.
-  `compile` cachea por firma de fuentes.
-- **Bloqueo** (`.smartwiki/.lock`): impide dos procesos simultáneos sobre el
-  mismo vault.
-- **Escritura atómica**: nunca deja páginas a medias.
-- **Relacionadas**: similitud determinista por etiquetas, cabeceras e IDF, sin
-  tokens; alimenta el grafo.
-- **Temas deterministas**: frecuencia documental (df) de etiquetas y entidades,
-  con fusión de variantes (`elite dangerous` / `elitedangerous`), filtro de
-  términos genéricos y nombres canónicos tomados del texto.
+Before writing, SmartWiki redacts obvious patterns: private keys,
+`password=`/`token=`, emails, IPs, MACs, URLs with credentials, and long hashes.
+`redact` checks already generated pages and `--apply` fixes them. `lint` reports
+any remaining match as an error. It is still a heuristic: review the output
+before publishing it.
 
-## Licencia
+## Design
 
-Uso personal. Ajusta a tu gusto.
+- **Manifest** (`.smartwiki/manifest.json`): hash, slug, metadata, topics,
+  analyses, and tokens. The basis for resuming and detecting stale pages.
+- **Cache** (`.smartwiki/cache/`): model response indexed by content hash + path
+  + title + prompt + model. Including path and title prevents two notes with the
+  same text (for example, empty ones) from sharing a result. `compile` caches by
+  source signature.
+- **Lock** (`.smartwiki/.lock`): prevents two simultaneous processes on the same
+  vault.
+- **Atomic writes**: pages are never left half-written.
+- **Related notes**: deterministic similarity by tags, headings, and IDF, with
+  no tokens; it feeds the graph.
+- **Deterministic topics**: document frequency (df) of tags and entities, with
+  variant merging (`elite dangerous` / `elitedangerous`), generic-term filtering,
+  and canonical names taken from the text.
+
+## License
+
+Personal use. Adjust to your needs.
