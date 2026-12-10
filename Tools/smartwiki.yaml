@@ -1,0 +1,53 @@
+# smartwiki.yaml — configuración del vault y del modelo
+#
+# Rutas relativas al directorio de este fichero (Tools/).
+# Todos los valores admiten ${VAR} o ${VAR:-default}.
+
+vault:
+  root: ".."            # raíz del repositorio (el directorio padre de Tools/)
+  source: "Source"      # notas de entrada
+  wiki: "Wiki"          # páginas generadas
+  work: ".smartwiki"    # manifiesto, caché y logs (no versionar)
+
+  include:
+    - "**/*.md"
+    - "*.md"
+
+  exclude:
+    - "**/AGENTS.md"
+    - "**/CLAUDE.md"
+    - "**/.obsidian/**"
+    - "**/.trash/**"
+    - "**/*.excalidraw.md"
+
+model:
+  # Endpoint OpenAI-compatible. Cualquier servidor compatible sirve:
+  # llama.cpp, vLLM, Ollama (/v1), OpenRouter, etc.
+  base_url: "${SMARTWIKI_BASE_URL:-http://llama.eraser:8080/v1}"
+  model: "${SMARTWIKI_MODEL:-qwen4-35b-a3b}"
+  api_key: "${SMARTWIKI_API_KEY:-}"
+
+  temperature: 0.1
+  max_tokens: 900
+  timeout: 300
+  retries: 2
+
+  # Desactiva el "thinking" del modelo (respuestas más rápidas y JSON estable).
+  # Si tu servidor no lo soporta, deja el bloque vacío.
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+
+ingest:
+  max_chars: 24000      # recorta notas largas antes de enviarlas
+  min_chars: 40         # umbral de aviso para notas casi vacías
+  limit: 0              # 0 = todas
+  skip_unchanged: true  # no re-resume notas cuyo contenido no cambió
+
+query:
+  top_k: 8
+  expand_links: true
+  max_context_chars: 14000
+
+quality:
+  judge_sample: 0       # >0: usa el modelo para evaluar N páginas

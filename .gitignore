@@ -1,0 +1,11 @@
+# estado y caché de smartwiki
+.smartwiki/
+*.tmp
+
+# temporales de editores
+.DS_Store
+*.swp
+
+# por si se trabaja dentro como vault Obsidian
+.obsidian/
+.trash/
