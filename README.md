@@ -221,4 +221,5 @@ before publishing it.
 
 ## License
 
-Personal use. Adjust to your needs.
+This is a personal project published as a reference. No open-source license is
+granted yet; if you want to reuse or redistribute it, open an issue first.
